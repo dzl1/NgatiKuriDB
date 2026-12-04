@@ -69,8 +69,9 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 #listCount { font-size: 12px; }
 .people-list { list-style: none; margin: 0; padding: 6px 8px 8px; overflow-y: auto; flex: 1; }
 .people-list a { display: flex; flex-direction: column; gap: 1px; padding: 9px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
-.people-list a:hover { background: #f0f2ec; }
-.people-list a.active { background: var(--mint); }
+.people-list li:nth-child(even) a { background: #f1f2ec; }
+.people-list a:hover, .people-list li:nth-child(even) a:hover { background: #e9ece4; }
+.people-list a.active, .people-list li:nth-child(even) a.active { background: var(--mint); }
 .people-list .name { font-weight: 500; }
 .people-list .sub { font-size: 12px; color: var(--muted); }
 .people-list .none { padding: 20px 10px; color: var(--muted); }
@@ -158,7 +159,7 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 .stats-head { display: flex; align-items: center; justify-content: space-between; }
 .stats-head h2 { font: 600 15px var(--display); }
 .stats-head .button { height: 28px; padding: 0 10px; font-size: 13px; }
-.stats-body { display: grid; grid-template-columns: auto minmax(280px, 460px) 1fr; align-items: center; gap: 12px 32px; margin-top: 4px; }
+.stats-body { display: grid; grid-template-columns: auto minmax(280px, 460px); justify-content: center; align-items: center; gap: 12px 40px; margin-top: 4px; }
 .donut-wrap { position: relative; width: 132px; height: 132px; }
 .donut { width: 100%; height: 100%; display: block; overflow: visible; }
 .seg { stroke: var(--white); stroke-width: 1.5; stroke-linejoin: round; transition: opacity .15s; cursor: default; }
@@ -190,7 +191,7 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 .swatch { width: 10px; height: 10px; border-radius: 3px; }
 .lg-count { font-variant-numeric: tabular-nums; font-weight: 500; text-align: right; }
 .lg-pct { font-variant-numeric: tabular-nums; color: var(--muted); text-align: right; }
-.stats-note { font-size: 12px; max-width: 260px; align-self: end; }
+.stats-note { grid-column: 1 / -1; justify-self: center; text-align: center; font-size: 12px; max-width: 640px; }
 
 /* Loading */
 .spinner { display: inline-block; width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--green); border-radius: 50%; animation: spin .8s linear infinite; }

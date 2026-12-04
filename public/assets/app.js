@@ -148,6 +148,10 @@ function renderStats({ total, groups }) {
     const a = ((Number(seg.dataset.mid) - 90) * Math.PI) / 180; const box = svg.getBoundingClientRect(); const s = box.width / 120;
     tip.style.left = `${(C + (R + 6) * Math.cos(a)) * s}px`; tip.style.top = `${(C + (R + 6) * Math.sin(a)) * s}px`;
     tip.classList.toggle('left', Math.cos(a) < 0); tip.hidden = false;
+    // Keep the popup on screen: flip it to the other side of the ring if it would run off either edge.
+    const t = tip.getBoundingClientRect();
+    if (t.right > window.innerWidth - 8) tip.classList.add('left');
+    else if (t.left < 8) tip.classList.remove('left');
   };
   svg.querySelectorAll('.seg').forEach((p) => {
     p.addEventListener('pointerenter', () => focus(p.dataset.key)); p.addEventListener('pointerleave', () => focus(null));
