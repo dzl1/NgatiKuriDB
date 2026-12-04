@@ -1,0 +1,398 @@
+// Harbour API. Roles: 1 Viewer (read), 2 Editor (+ add/edit), 3 Admin (+ archive/restore/export, upload/delete files).
+// Every change is written to dbo.AuditLog in the same transaction as the change itself.
+const crypto = require('node:crypto');
+const path = require('node:path');
+const sql = require('mssql');
+
+const VIEWER = 1; const EDITOR = 2; const ADMIN = 3;
+let poolPromise;
+function db() {
+  poolPromise ??= sql.connect({
+    server: process.env.SQL_SERVER || 'sql-ngatikuri-harbour.database.windows.net',
+    database: process.env.SQL_DATABASE || 'harbour',
+    options: { encrypt: true },
+    authentication: { type: 'azure-active-directory-default', options: {} },
+    pool: { max: 5 },
+  }).catch((err) => { poolPromise = undefined; throw err; });
+  return poolPromise;
+}
+
+// Editable person fields: [column, SQL type, max length or kind]
+const FIELDS = [
+  ['FirstName', sql.NVarChar(100), 100], ['MiddleNames', sql.NVarChar(120), 120], ['LastName', sql.NVarChar(100), 100],
+  ['DOB', sql.Date, 'date'], ['Gender', sql.NVarChar(2), 2],
+  ['Address0', sql.NVarChar(100), 100], ['Address1', sql.NVarChar(100), 100], ['Address2', sql.NVarChar(100), 100], ['Address3', sql.NVarChar(100), 100],
+  ['PhoneNumber', sql.NVarChar(40), 40], ['Mobile', sql.NVarChar(40), 40], ['Email', sql.NVarChar(200), 200],
+  ['ApplicantStatusID', sql.Int, 'int'], ['Deceased', sql.Bit, 'bool'], ['DeceasedDate', sql.Date, 'date'], ['Notes', sql.NVarChar(sql.MAX), 20000],
+];
+const LABELS = { FirstName: 'First name', LastName: 'Last name', MiddleNames: 'Middle names', DOB: 'Date of birth', DeceasedDate: 'Date of death', Email: 'Email', ApplicantStatusID: 'Status' };
+
+class HttpError extends Error { constructor(status, message, extra) { super(message); this.status = status; this.extra = extra; } }
+
+function clean(body) {
+  const out = {}; const errors = [];
+  for (const [col, , kind] of FIELDS) {
+    let v = body[col];
+    if (kind === 'bool') { out[col] = Boolean(v); continue; }
+    if (v === undefined || v === null || String(v).trim() === '') { out[col] = null; continue; }
+    v = String(v).trim();
+    if (kind === 'date') {
+      const d = new Date(`${v}T00:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(d.getTime())) errors.push(`${LABELS[col]} is not a valid date.`);
+      else if (d > new Date()) errors.push(`${LABELS[col]} can't be in the future.`);
+      out[col] = v;
+    } else if (kind === 'int') {
+      if (!/^\d+$/.test(v)) errors.push(`${LABELS[col] || col} is not valid.`);
+      out[col] = Number(v);
+    } else {
+      if (v.length > kind) errors.push(`${LABELS[col] || col} is too long (max ${kind} characters).`);
+      out[col] = v;
+    }
+  }
+  if (out.Email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(out.Email)) errors.push('Email address looks incomplete.');
+  if (!out.Deceased) out.DeceasedDate = null;
+  if (out.DOB && out.DOB < '1850-01-01') errors.push('Date of birth is too long ago. Check the year.');
+  if (out.DOB && out.DeceasedDate && out.DeceasedDate < out.DOB) errors.push("Date of death can't be before date of birth.");
+  if (errors.length) throw new HttpError(400, errors.join(' '), { errors });
+  return out;
+}
+
+// Completeness rules. New people must be complete. Old (migrated) records may still be incomplete, so an edit
+// is allowed as long as it doesn't clear a required field that already had a value.
+const CONTACT = ['Address0', 'Address1', 'Address2', 'Address3', 'PhoneNumber', 'Mobile', 'Email'];
+const PLACEHOLDER = /^(unknown|unk|not known|tbc|tba|tbd|n\/a|none|nil|test|testing|xxx+|new|baby|no name|\?+|-+|\.+)$/i;
+const hasContact = (p) => CONTACT.some((c) => p[c] != null && String(p[c]).trim() !== '');
+async function checkComplete(reqOrTx, data, before) {
+  const errors = []; const fields = [];
+  const fail = (msg, ...cols) => { errors.push(msg); fields.push(...cols); };
+  const missing = (col) => data[col] == null && (!before || before[col] != null);
+  for (const col of ['FirstName', 'LastName']) {
+    if (missing(col)) fail(`Enter a ${LABELS[col].toLowerCase()}.`, col);
+    else if (data[col] != null && (!before || data[col] !== before[col])) {
+      if (!/\p{L}/u.test(data[col])) fail(`${LABELS[col]} must contain letters.`, col);
+      else if (PLACEHOLDER.test(data[col])) fail(`"${data[col]}" isn't a real ${LABELS[col].toLowerCase()}. Enter their actual name.`, col);
+    }
+  }
+  if (missing('DOB')) fail('Enter a date of birth.', 'DOB');
+  if (missing('ApplicantStatusID')) fail('Choose a status.', 'ApplicantStatusID');
+  if (!data.Deceased && !hasContact(data) && (!before || hasContact(before))) fail('Enter at least one way to contact them: address, phone, mobile or email.', ...CONTACT);
+  if (data.ApplicantStatusID != null) {
+    const r = await new sql.Request(reqOrTx).input('s', sql.Int, data.ApplicantStatusID).query('SELECT 1 AS ok FROM dbo.ApplicantStatus WHERE ApplicantStatusID = @s AND ApplicantStatusID > 0');
+    if (!r.recordset.length) fail('Choose a valid status.', 'ApplicantStatusID');
+  }
+  if (errors.length) throw new HttpError(400, errors.join(' '), { errors, fields: [...new Set(fields)] });
+}
+
+// People with the same first name, last name and date of birth (archived included, so they can be restored instead).
+async function findDuplicates(reqOrTx, data) {
+  if (!data.FirstName || !data.LastName || !data.DOB) return [];
+  const r = await new sql.Request(reqOrTx).input('f', sql.NVarChar(100), data.FirstName).input('l', sql.NVarChar(100), data.LastName).input('d', sql.Date, data.DOB)
+    .query(`SELECT TOP 5 ApplicantID AS id, FirstName AS first, MiddleNames AS middle, LastName AS last, CONVERT(char(10), DOB, 23) AS dob,
+      CASE WHEN DeletedAt IS NULL THEN 0 ELSE 1 END AS archived
+      FROM dbo.Applicants WHERE LTRIM(RTRIM(FirstName)) = @f AND LTRIM(RTRIM(LastName)) = @l AND DOB = @d ORDER BY ApplicantID`);
+  return r.recordset;
+}
+
+async function readJson(req) {
+  let size = 0; const chunks = [];
+  for await (const c of req) { size += c.length; if (size > 100_000) throw new HttpError(413, 'Request too large.'); chunks.push(c); }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { throw new HttpError(400, 'Invalid request.'); }
+}
+
+const audit = (tx, user, action, id, before, after, table = 'Applicants') => new sql.Request(tx)
+  .input('by', user.email).input('action', action).input('table', table).input('id', String(id))
+  .input('before', before ? JSON.stringify(before) : null).input('after', after ? JSON.stringify(after) : null)
+  .query('INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID, Before, After) VALUES (@by, @action, @table, @id, @before, @after)');
+
+// ---------- person files (Azure Blob Storage, reached with the app's managed identity) ----------
+const MAX_FILE = 25 * 1024 * 1024;
+let container;
+function files() {
+  if (!container) {
+    const account = process.env.FILES_ACCOUNT;
+    if (!account) throw new HttpError(503, "File storage isn't set up yet.");
+    const { BlobServiceClient } = require('@azure/storage-blob');
+    const { DefaultAzureCredential } = require('@azure/identity');
+    container = new BlobServiceClient(`https://${account}.blob.core.windows.net`, new DefaultAzureCredential())
+      .getContainerClient(process.env.FILES_CONTAINER || 'person-files');
+  }
+  return container;
+}
+// The file's type comes from its contents, not its name, so a renamed file can't slip through.
+const PREVIEWABLE = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+function detectType(buf, name) {
+  const ext = path.extname(name).toLowerCase();
+  const starts = (...bytes) => bytes.every((b, i) => buf[i] === b);
+  if (starts(0x25, 0x50, 0x44, 0x46, 0x2d)) return 'application/pdf';
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
+  if (starts(0x49, 0x49, 0x2a, 0x00) || starts(0x4d, 0x4d, 0x00, 0x2a)) return 'image/tiff';
+  if (buf.toString('latin1', 4, 8) === 'ftyp' && /^(heic|heix|hevc|heim|heis|mif1|msf1)$/.test(buf.toString('latin1', 8, 12))) return 'image/heic';
+  if (starts(0x50, 0x4b, 0x03, 0x04) && ext === '.docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (starts(0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1) && ext === '.doc') return 'application/msword';
+  return null;
+}
+async function readUpload(req) {
+  if (Number(req.headers['content-length']) > MAX_FILE) throw new HttpError(413, 'That file is too large. The limit is 25 MB.');
+  let size = 0; const chunks = [];
+  for await (const c of req) { size += c.length; if (size > MAX_FILE) throw new HttpError(413, 'That file is too large. The limit is 25 MB.'); chunks.push(c); }
+  if (!size) throw new HttpError(400, 'That file is empty.');
+  return Buffer.concat(chunks);
+}
+const header = (req, name, max) => {
+  let v = req.headers[name]; if (!v) return null;
+  try { v = decodeURIComponent(String(v)); } catch { throw new HttpError(400, 'Invalid request.'); }
+  v = v.replace(/[\u0000-\u001f\u007f]/g, '').trim(); return v ? v.slice(0, max) : null;
+};
+
+// Membership group for the stats donut and list filter. Deceased people form their own group whatever their status.
+const groupSql = (t = '') => `CASE WHEN ${t}Deceased = 1 THEN 'deceased' WHEN ${t}ApplicantStatusID = 30 THEN 'registered'
+  WHEN ${t}ApplicantStatusID = 1 THEN 'unregistered' WHEN ${t}ApplicantStatusID IN (10, 20) THEN 'applying'
+  WHEN ${t}ApplicantStatusID = 2 THEN 'nonBeneficiary' ELSE 'other' END`;
+
+const PERSON_COLS = `ApplicantID, FirstName, MiddleNames, LastName, CONVERT(char(10), DOB, 23) AS DOB, Gender, Address0, Address1, Address2, Address3,
+  PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy`;
+
+async function getPerson(reqOrTx, id) {
+  const r = await new sql.Request(reqOrTx).input('id', sql.Int, id)
+    .query(`SELECT ${PERSON_COLS}, CONVERT(varchar(20), CAST(RowVer AS bigint)) AS Version FROM dbo.Applicants WITH (UPDLOCK) WHERE ApplicantID = @id`);
+  return r.recordset[0];
+}
+
+function authorize(user, level) {
+  if (!user) throw new HttpError(401, 'Please sign in.');
+  if (user.level < level) throw new HttpError(403, "You don't have permission to do that.");
+}
+
+async function transaction(fn) {
+  const tx = new sql.Transaction(await db());
+  await tx.begin();
+  try { const result = await fn(tx); await tx.commit(); return result; } catch (e) { await tx.rollback().catch(() => {}); throw e; }
+}
+
+const routes = [
+  ['GET', /^\/api\/me$/, VIEWER, async ({ user }) => ({ name: user.name, email: user.email, role: user.role })],
+
+  ['GET', /^\/api\/lookups$/, VIEWER, async () => {
+    const r = await (await db()).request().query('SELECT ApplicantStatusID AS id, ApplicantStatus AS label FROM dbo.ApplicantStatus WHERE ApplicantStatusID > 0 ORDER BY ApplicantStatusID');
+    return { statuses: r.recordset };
+  }],
+
+  ['GET', /^\/api\/people$/, VIEWER, async ({ user, url }) => {
+    const archived = url.searchParams.get('archived') === '1';
+    if (archived && user.level < ADMIN) throw new HttpError(403, 'Only admins can see archived people.');
+    const r = await (await db()).request().query(`SELECT a.ApplicantID AS id, a.FirstName AS first, a.MiddleNames AS middle, a.LastName AS last,
+      CONVERT(char(10), a.DOB, 23) AS dob, s.ApplicantStatus AS status, a.Deceased AS deceased, a.Email AS email, a.Mobile AS mobile, ${groupSql('a.')} AS grp
+      FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
+      WHERE a.DeletedAt IS ${archived ? 'NOT ' : ''}NULL`);
+    return r.recordset;
+  }],
+
+  ['GET', /^\/api\/people\/(\d+)$/, VIEWER, async ({ user, id }) => {
+    const pool = await db();
+    const person = await getPerson(pool, id);
+    if (!person || (person.DeletedAt && user.level < ADMIN)) throw new HttpError(404, 'Person not found.');
+    const q = (text) => pool.request().input('id', sql.Int, id).query(text).then((r) => r.recordset);
+    const [links, attachments, notes, uploads] = await Promise.all([
+      q(`SELECT 'child' AS kind, a.ApplicantID AS id, a.FirstName AS first, a.LastName AS last, CONVERT(char(10), a.DOB, 23) AS dob
+           FROM dbo.ApplicantRelationships r JOIN dbo.Applicants a ON a.ApplicantID = r.ChildApplicantID
+           WHERE r.ParentApplicantID = @id AND r.Inactive = 0 AND a.DeletedAt IS NULL
+         UNION ALL
+         SELECT 'parent', a.ApplicantID, a.FirstName, a.LastName, CONVERT(char(10), a.DOB, 23)
+           FROM dbo.ApplicantRelationships r JOIN dbo.Applicants a ON a.ApplicantID = r.ParentApplicantID
+           WHERE r.ChildApplicantID = @id AND r.Inactive = 0 AND a.DeletedAt IS NULL`),
+      q(`SELECT AttachmentDescription AS description, AttachmentAddress AS path, CONVERT(char(10), Added, 23) AS added
+           FROM dbo.Attachments WHERE ApplicantID = @id ORDER BY Added DESC`),
+      q('SELECT AllNotes AS text FROM dbo.Notes WHERE ApplicantID = @id ORDER BY NoteID'),
+      q(`SELECT FileID AS id, FileName AS name, ContentType AS type, SizeBytes AS size, Description AS description,
+           CONVERT(char(10), UploadedAt, 23) AS uploaded, UploadedBy AS uploadedBy
+           FROM dbo.Files WHERE ApplicantID = @id AND DeletedAt IS NULL ORDER BY UploadedAt DESC, FileID DESC`),
+    ]);
+    return { person, links, attachments, notes, files: uploads };
+  }],
+
+  ['POST', /^\/api\/people$/, EDITOR, async ({ user, body }) => {
+    const data = clean(body);
+    return transaction(async (tx) => {
+      await checkComplete(tx, data, null);
+      if (body.confirmDuplicate !== true) {
+        const duplicates = await findDuplicates(tx, data);
+        if (duplicates.length) throw new HttpError(409, 'Someone with this name and date of birth is already in Harbour.', { duplicates });
+      }
+      const next = await new sql.Request(tx).query('SELECT ISNULL(MAX(ApplicantID), 0) + 1 AS id FROM dbo.Applicants WITH (TABLOCKX, HOLDLOCK)');
+      const id = next.recordset[0].id;
+      const req = new sql.Request(tx).input('id', sql.Int, id).input('by', user.email);
+      FIELDS.forEach(([col, type]) => req.input(col, type, data[col]));
+      await req.query(`INSERT dbo.Applicants (ApplicantID, ${FIELDS.map(([c]) => c).join(', ')}, UpdatedAt, UpdatedBy)
+        VALUES (@id, ${FIELDS.map(([c]) => `@${c}`).join(', ')}, SYSUTCDATETIME(), @by)`);
+      await audit(tx, user, 'INSERT', id, null, data);
+      return { id };
+    });
+  }],
+
+  ['PUT', /^\/api\/people\/(\d+)$/, EDITOR, async ({ user, id, body }) => {
+    const data = clean(body);
+    return transaction(async (tx) => {
+      const before = await getPerson(tx, id);
+      if (!before || before.DeletedAt) throw new HttpError(404, 'Person not found.');
+      if (String(body.Version) !== before.Version) throw new HttpError(409, 'Someone else changed this person while you were editing. Reload to see their changes, then make yours again.');
+      await checkComplete(tx, data, before);
+      const req = new sql.Request(tx).input('id', sql.Int, id).input('by', user.email);
+      FIELDS.forEach(([col, type]) => req.input(col, type, data[col]));
+      await req.query(`UPDATE dbo.Applicants SET ${FIELDS.map(([c]) => `${c} = @${c}`).join(', ')}, UpdatedAt = SYSUTCDATETIME(), UpdatedBy = @by WHERE ApplicantID = @id`);
+      const changedBefore = {}; const changedAfter = {};
+      for (const [c] of FIELDS) if (String(before[c] ?? '') !== String(data[c] ?? '')) { changedBefore[c] = before[c]; changedAfter[c] = data[c]; }
+      if (Object.keys(changedAfter).length) await audit(tx, user, 'UPDATE', id, changedBefore, changedAfter);
+      return { id };
+    });
+  }],
+
+  // Upload: the request body is the file itself; name and description travel in headers (URI-encoded).
+  ['POST', /^\/api\/people\/(\d+)\/files$/, ADMIN, async ({ user, id, req }) => {
+    const pool = await db();
+    const person = (await pool.request().input('id', sql.Int, id).query('SELECT DeletedAt FROM dbo.Applicants WHERE ApplicantID = @id')).recordset[0];
+    if (!person || person.DeletedAt) throw new HttpError(404, 'Person not found.');
+    const fileName = header(req, 'x-file-name', 255) || 'file';
+    const description = header(req, 'x-file-description', 200);
+    const data = await readUpload(req);
+    const type = detectType(data, fileName);
+    if (!type) throw new HttpError(415, `"${fileName}" isn't a supported file. Upload a PDF, JPG, PNG, HEIC, TIFF or Word document.`);
+    const blobName = `${id}/${crypto.randomUUID()}`;
+    const blob = files().getBlockBlobClient(blobName);
+    await blob.uploadData(data, { blobHTTPHeaders: { blobContentType: type } });
+    try {
+      return await transaction(async (tx) => {
+        const r = await new sql.Request(tx).input('a', sql.Int, id).input('b', blobName).input('n', fileName).input('t', type)
+          .input('s', sql.BigInt, data.length).input('d', description).input('by', user.email)
+          .query(`INSERT dbo.Files (ApplicantID, BlobName, FileName, ContentType, SizeBytes, Description, UploadedBy)
+            OUTPUT INSERTED.FileID AS id VALUES (@a, @b, @n, @t, @s, @d, @by)`);
+        const fileId = r.recordset[0].id;
+        await audit(tx, user, 'FILE_UPLOAD', fileId, null, { ApplicantID: id, FileName: fileName, ContentType: type, SizeBytes: data.length, Description: description }, 'Files');
+        return { id: fileId };
+      });
+    } catch (e) { await blob.deleteIfExists().catch(() => {}); throw e; }
+  }, { raw: true }],
+
+  // Download / preview. Viewing a file is recorded in the audit log, as these are personal documents.
+  ['GET', /^\/api\/files\/(\d+)$/, VIEWER, async ({ user, id, url }) => {
+    const pool = await db();
+    const f = (await pool.request().input('id', sql.Int, id).query(`SELECT f.ApplicantID, f.BlobName, f.FileName, f.ContentType, a.DeletedAt AS PersonArchived
+      FROM dbo.Files f JOIN dbo.Applicants a ON a.ApplicantID = f.ApplicantID WHERE f.FileID = @id AND f.DeletedAt IS NULL`)).recordset[0];
+    if (!f || (f.PersonArchived && user.level < ADMIN)) throw new HttpError(404, 'File not found.');
+    const data = await files().getBlockBlobClient(f.BlobName).downloadToBuffer();
+    await audit(pool, user, 'FILE_VIEW', id, null, { ApplicantID: f.ApplicantID }, 'Files');
+    const inline = PREVIEWABLE.has(f.ContentType) && url.searchParams.get('download') !== '1';
+    const ascii = f.FileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+    return { file: data, headers: {
+      'Content-Type': f.ContentType,
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(f.FileName)}`,
+      'Cache-Control': 'private, no-store',
+      // Uploaded content runs no script in Harbour's origin; PDFs keep the browser's own viewer.
+      'Content-Security-Policy': f.ContentType === 'application/pdf' ? "frame-ancestors 'none'" : "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    } };
+  }],
+
+  ['DELETE', /^\/api\/files\/(\d+)$/, ADMIN, async ({ user, id }) => {
+    const f = await transaction(async (tx) => {
+      const row = (await new sql.Request(tx).input('id', sql.Int, id)
+        .query('SELECT ApplicantID, BlobName, FileName FROM dbo.Files WITH (UPDLOCK) WHERE FileID = @id AND DeletedAt IS NULL')).recordset[0];
+      if (!row) throw new HttpError(404, 'File not found.');
+      await new sql.Request(tx).input('id', sql.Int, id).input('by', user.email)
+        .query('UPDATE dbo.Files SET DeletedAt = SYSUTCDATETIME(), DeletedBy = @by WHERE FileID = @id');
+      await audit(tx, user, 'FILE_DELETE', id, { ApplicantID: row.ApplicantID, FileName: row.FileName }, null, 'Files');
+      return row;
+    });
+    // Blob soft delete keeps the file recoverable for 30 days.
+    await files().getBlockBlobClient(f.BlobName).deleteIfExists().catch((e) => console.error('[harbour files] delete', id, e.message));
+    return { id };
+  }],
+
+  ['DELETE', /^\/api\/people\/(\d+)$/, ADMIN, async ({ user, id }) => transaction(async (tx) => {
+    const before = await getPerson(tx, id);
+    if (!before || before.DeletedAt) throw new HttpError(404, 'Person not found.');
+    await new sql.Request(tx).input('id', sql.Int, id).input('by', user.email)
+      .query('UPDATE dbo.Applicants SET DeletedAt = SYSUTCDATETIME(), DeletedBy = @by WHERE ApplicantID = @id');
+    await audit(tx, user, 'ARCHIVE', id, before, null);
+    return { id };
+  })],
+
+  ['POST', /^\/api\/people\/(\d+)\/restore$/, ADMIN, async ({ user, id }) => transaction(async (tx) => {
+    const before = await getPerson(tx, id);
+    if (!before || !before.DeletedAt) throw new HttpError(404, 'Archived person not found.');
+    await new sql.Request(tx).input('id', sql.Int, id)
+      .query('UPDATE dbo.Applicants SET DeletedAt = NULL, DeletedBy = NULL WHERE ApplicantID = @id');
+    await audit(tx, user, 'RESTORE', id, null, { ApplicantID: id });
+    return { id };
+  })],
+
+  // Membership split for the stats panel (active records only; archived people excluded).
+  ['GET', /^\/api\/stats$/, VIEWER, async () => {
+    const pool = await db();
+    const [r, d] = await Promise.all([
+      pool.request().query(`SELECT ${groupSql()} AS grp, COUNT(*) AS n FROM dbo.Applicants WHERE DeletedAt IS NULL GROUP BY ${groupSql()}`),
+      pool.request().query(`SELECT COALESCE(s.ApplicantStatus, 'No status') AS status, COUNT(*) AS n
+        FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
+        WHERE a.DeletedAt IS NULL AND a.Deceased = 1 GROUP BY COALESCE(s.ApplicantStatus, 'No status') ORDER BY COUNT(*) DESC`),
+    ]);
+    const counts = Object.fromEntries(r.recordset.map((x) => [x.grp, x.n]));
+    const deceasedBy = d.recordset.map((x) => `${x.status}: ${x.n.toLocaleString('en-NZ')}`).join(' · ');
+    return {
+      total: r.recordset.reduce((s, x) => s + x.n, 0),
+      groups: [
+        { key: 'registered', label: 'Registered', detail: 'Living registered whānau members' },
+        { key: 'unregistered', label: 'Unregistered', detail: 'Living unregistered whānau members' },
+        { key: 'applying', label: 'Application in progress', detail: 'Living people whose application was received or needs more information' },
+        { key: 'nonBeneficiary', label: 'Non-beneficiary', detail: 'Living non-beneficiary whānau members' },
+        { key: 'other', label: 'Other', detail: 'Living people whose application was rejected or cancelled, or with no status set' },
+        { key: 'deceased', label: 'Deceased', detail: `Everyone recorded as deceased, whatever their status${deceasedBy ? `. ${deceasedBy}` : ''}` },
+      ].map((g) => ({ ...g, count: counts[g.key] || 0 })),
+    };
+  }],
+
+  ['GET', /^\/api\/export\.csv$/, ADMIN, async ({ user }) => {
+    const r = await (await db()).request().query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB, a.Gender,
+      a.Address0, a.Address1, a.Address2, a.Address3, a.PhoneNumber, a.Mobile, a.Email, s.ApplicantStatus AS Status, a.Deceased,
+      CONVERT(char(10), a.DeceasedDate, 23) AS DeceasedDate, a.Notes
+      FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
+      WHERE a.DeletedAt IS NULL ORDER BY a.LastName, a.FirstName`);
+    await transaction((tx) => new sql.Request(tx).input('by', user.email).input('n', String(r.recordset.length))
+      .query("INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID) VALUES (@by, 'EXPORT', 'Applicants', @n)"));
+    const cols = Object.keys(r.columns);
+    // Prefix cells that a spreadsheet would treat as a formula.
+    const cell = (v) => { let s = v == null ? '' : v === true ? 'Yes' : v === false ? 'No' : String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const csv = '﻿' + [cols.join(','), ...r.recordset.map((row) => cols.map((c) => cell(row[c])).join(','))].join('\r\n');
+    return { csv, filename: `harbour-people-${new Date().toISOString().slice(0, 10)}.csv` };
+  }],
+];
+
+async function handle(req, res, url, user, send) {
+  const json = (status, body) => send(res, status, JSON.stringify(body), { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  try {
+    // Unauthenticated health check: confirms the database is reachable, returns no data.
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      await (await db()).request().query('SELECT 1 AS ok');
+      return json(200, { status: 'ok' });
+    }
+    const route = routes.find(([m, re]) => m === req.method && re.test(url.pathname));
+    if (!route) throw new HttpError(404, 'Not found.');
+    const [, re, level, fn, opts = {}] = route;
+    authorize(user, level);
+    // Changes must come from the app itself (a cross-site form can't set this header).
+    if (req.method !== 'GET' && req.headers['x-harbour'] !== '1') throw new HttpError(403, 'Request blocked.');
+    const match = url.pathname.match(re);
+    const body = ['POST', 'PUT'].includes(req.method) && !opts.raw ? await readJson(req) : {};
+    const result = await fn({ user, url, body, req, id: match[1] ? Number(match[1]) : undefined });
+    if (result?.file) return send(res, 200, result.file, result.headers);
+    if (result?.csv !== undefined) {
+      return send(res, 200, result.csv, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${result.filename}"`, 'Cache-Control': 'no-store' });
+    }
+    json(200, result);
+  } catch (err) {
+    if (err instanceof HttpError) return json(err.status, { error: err.message, ...err.extra });
+    console.error('[harbour api]', req.method, url.pathname, err);
+    json(500, { error: 'Something went wrong talking to the database. Please try again.' });
+  }
+}
+
+module.exports = { handle };

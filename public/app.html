@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Harbour · People</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=Manrope:wght@600;700&display=swap">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body class="app">
+  <div id="loader" class="loader" role="status" aria-live="polite">
+    <span class="brand-mark brand-mark-lg" aria-hidden="true">H</span>
+    <span class="spinner" aria-hidden="true"></span>
+    <p id="loaderText">Loading Harbour…</p>
+  </div>
+  <header class="topbar">
+    <a class="brand" href="/people"><span class="brand-mark" aria-hidden="true">H</span>Harbour</a>
+    <div class="topbar-right">
+      <a id="exportLink" class="button button-quiet" href="/api/export.csv" hidden>Export CSV</a>
+      <span class="who"><span id="userName"></span><span id="userRole" class="role"></span></span>
+      <a class="button button-quiet" href="/.auth/logout?post_logout_redirect_uri=/">Sign out</a>
+    </div>
+  </header>
+
+  <section class="stats" id="stats" aria-labelledby="statsHeading">
+    <div class="stats-head">
+      <h2 id="statsHeading">Membership</h2>
+      <button id="statsToggle" class="button button-quiet" aria-expanded="true" aria-controls="statsBody">Hide</button>
+    </div>
+    <div class="stats-body" id="statsBody">
+      <div class="donut-wrap">
+        <svg id="donut" class="donut" viewBox="0 0 120 120" role="img" aria-labelledby="donutTitle"><title id="donutTitle">Membership by status</title></svg>
+        <div class="donut-centre"><strong id="statsTotal">–</strong><span>people</span></div>
+        <div id="donutTip" class="chart-tip" role="tooltip" hidden></div>
+      </div>
+      <ul id="statsLegend" class="stats-legend"></ul>
+      <p id="statsNote" class="stats-note muted"></p>
+    </div>
+  </section>
+
+  <div class="workspace" id="workspace">
+    <section class="list-pane" aria-label="People">
+      <div class="list-tools">
+        <div class="list-title">
+          <h1 id="listHeading">People</h1>
+          <button id="addButton" class="button button-primary" hidden>+ Add person</button>
+        </div>
+        <input id="search" type="search" placeholder="Search name, email, phone or ID" autocomplete="off" aria-label="Search people">
+        <div class="list-filters">
+          <select id="sort" aria-label="Sort">
+            <option value="az">Last name A–Z</option>
+            <option value="za">Last name Z–A</option>
+            <option value="dob">Date of birth (oldest first)</option>
+          </select>
+          <label id="archivedToggle" class="check" hidden><input type="checkbox" id="showArchived"> Archived</label>
+        </div>
+        <p id="groupFilter" class="filter-chip" hidden><span>Showing: <strong id="groupFilterName"></strong></span>
+          <button id="groupFilterClear" type="button" aria-label="Clear filter" title="Clear filter">×</button></p>
+        <p id="listCount" class="muted"></p>
+      </div>
+      <ul id="peopleList" class="people-list"></ul>
+      <button id="moreButton" class="button button-quiet more" hidden>Show more</button>
+    </section>
+
+    <section class="detail-pane" id="detail" aria-live="polite">
+      <div class="empty"><p>Select a person to see their details.</p></div>
+    </section>
+  </div>
+
+  <dialog id="confirmDialog">
+    <form method="dialog">
+      <h2 id="confirmTitle"></h2>
+      <p id="confirmText"></p>
+      <div class="actions">
+        <button value="cancel" class="button">Cancel</button>
+        <button value="ok" id="confirmOk" class="button button-danger"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

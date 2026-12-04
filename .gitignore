@@ -1,2 +1,5 @@
 /data/*.accdb
 /data/*.accde
+/data/*.csv
+/data/*.json
+node_modules/

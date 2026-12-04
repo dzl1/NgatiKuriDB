@@ -1,0 +1,448 @@
+// Harbour people app. Routes (hash): #/person/ID, #/person/ID/edit, #/new
+const $ = (sel) => document.querySelector(sel);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const LEVEL = { Viewer: 1, Editor: 2, Admin: 3 };
+const PAGE = 200;
+
+const state = { me: null, people: [], statuses: [], shown: PAGE, archived: false, current: null, group: null, groups: [] };
+const can = (role) => LEVEL[state.me?.role] >= LEVEL[role];
+
+async function api(path, options = {}) {
+  const res = await fetch(path, { credentials: 'same-origin', ...options,
+    headers: { 'X-Harbour': '1', ...(typeof options.body === 'string' ? { 'Content-Type': 'application/json' } : {}), ...options.headers } });
+  if (res.status === 401) { location.href = '/'; throw new Error('Signed out'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong.'), { status: res.status, data });
+  return data;
+}
+
+function toast(message, isError = false) {
+  const t = $('#toast'); t.textContent = message; t.className = `toast${isError ? ' toast-error' : ''}`; t.hidden = false;
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, 4000);
+}
+
+function confirmAction(title, text, okLabel) {
+  const dlg = $('#confirmDialog');
+  $('#confirmTitle').textContent = title; $('#confirmText').textContent = text; $('#confirmOk').textContent = okLabel;
+  dlg.returnValue = ''; dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true }));
+}
+
+// ---------- formatting ----------
+const fullName = (p) => [p.first ?? p.FirstName, p.middle ?? p.MiddleNames, p.last ?? p.LastName].filter(Boolean).join(' ') || 'No name recorded';
+const listName = (p) => (p.last ? `${p.last}, ${p.first || ''}` : p.first || 'No name recorded');
+const nzDate = (iso) => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${Number(d)}/${Number(m)}/${y}`; };
+function age(iso, until) {
+  if (!iso) return null; const b = new Date(`${iso}T00:00:00`); const e = until ? new Date(`${until}T00:00:00`) : new Date();
+  let a = e.getFullYear() - b.getFullYear(); if (e < new Date(e.getFullYear(), b.getMonth(), b.getDate())) a--; return a >= 0 && a < 130 ? a : null;
+}
+const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+// ---------- list ----------
+function filtered() {
+  const q = fold($('#search').value.trim());
+  const terms = q.split(/\s+/).filter(Boolean);
+  let list = state.people;
+  if (state.group) list = list.filter((p) => p.grp === state.group);
+  if (terms.length) list = list.filter((p) => { const hay = p._hay ??= fold(`${p.first} ${p.middle} ${p.last} ${p.email} ${p.mobile} ${p.id}`); return terms.every((t) => hay.includes(t)); });
+  const by = $('#sort').value;
+  const key = (v) => (v || '').replace(/^[^\p{L}\p{N}]+/u, ''); // ignore leading "(", "-", spaces when sorting
+  const cmp = (a, b) => key(a).localeCompare(key(b), 'en', { sensitivity: 'base' });
+  const sorted = [...list];
+  if (by === 'dob') sorted.sort((a, b) => (a.dob ? 0 : 1) - (b.dob ? 0 : 1) || cmp(a.dob, b.dob) || cmp(a.last, b.last));
+  else sorted.sort((a, b) => (key(a.last) ? 0 : 1) - (key(b.last) ? 0 : 1) || cmp(a.last, b.last) || cmp(a.first, b.first));
+  if (by === 'za') sorted.reverse();
+  return sorted;
+}
+
+function renderList() {
+  const list = filtered();
+  const selected = currentId();
+  $('#listCount').textContent = `${list.length.toLocaleString()} ${state.archived ? 'archived ' : ''}${list.length === 1 ? 'person' : 'people'}`;
+  const g = state.groups.find((x) => x.key === state.group);
+  $('#groupFilter').hidden = !g; if (g) $('#groupFilterName').textContent = g.label;
+  $('#peopleList').innerHTML = list.slice(0, state.shown).map((p) => `
+    <li><a href="#/person/${p.id}" class="${p.id === selected ? 'active' : ''}">
+      <span class="name">${esc(listName(p))}${p.deceased ? ' <span class="tag">Deceased</span>' : ''}</span>
+      <span class="sub">${esc([p.dob ? nzDate(p.dob) : 'No DOB', p.status].filter(Boolean).join(' · '))}</span>
+    </a></li>`).join('') || '<li class="none">No one matches your search.</li>';
+  $('#moreButton').hidden = list.length <= state.shown;
+  $('#moreButton').textContent = `Show more (${(list.length - state.shown).toLocaleString()} left)`;
+}
+
+async function loadPeople() {
+  $('#listCount').textContent = 'Loading…';
+  $('#peopleList').innerHTML = '<li class="none loading"><span class="spinner spinner-sm" aria-hidden="true"></span>Loading people…</li>';
+  $('#moreButton').hidden = true;
+  state.people = await api(`/api/people${state.archived ? '?archived=1' : ''}`);
+  state.shown = PAGE;
+  $('#listHeading').textContent = state.archived ? 'Archived' : 'People';
+  renderList();
+  loadStats(); // counts change after add/edit/archive/restore
+}
+
+// ---------- membership stats (donut) ----------
+const pct = (n, total) => (total ? (n / total) * 100 : 0);
+const pctText = (n, total) => { const p = pct(n, total); return p > 0 && p < 0.1 ? '<0.1%' : `${p.toFixed(1)}%`; };
+
+async function loadStats() {
+  try { renderStats(await api('/api/stats')); } catch { $('#statsNote').textContent = 'Membership figures are unavailable right now.'; }
+}
+
+// Clicking a slice or legend row filters the list to that group; clicking it again (or ×) clears the filter.
+function setGroup(key) {
+  state.group = key && key !== state.group ? key : null;
+  if (state.group && state.archived) { state.archived = false; $('#showArchived').checked = false; loadPeople(); }
+  state.shown = PAGE;
+  markSelected();
+  if (state.group && /^#\/(person|new)/.test(location.hash) && matchMedia('(max-width: 760px)').matches) location.hash = '#/';
+  renderList();
+}
+function markSelected() {
+  $('#donut').classList.toggle('has-selection', Boolean(state.group));
+  $('#donut').querySelectorAll('.seg').forEach((p) => { const on = p.dataset.key === state.group; p.classList.toggle('sel', on); });
+  $('#statsLegend').querySelectorAll('li').forEach((li) => { const on = li.dataset.key === state.group; li.classList.toggle('sel', on); li.setAttribute('aria-pressed', String(on)); });
+}
+
+function renderStats({ total, groups }) {
+  const svg = $('#donut'); const tip = $('#donutTip');
+  state.groups = groups;
+  $('#statsTotal').textContent = total.toLocaleString();
+  $('#statsNote').textContent = 'Each person is counted once: deceased people are in Deceased, whatever their status. Archived records are not counted. Click a group to filter the list.';
+
+  // Ring geometry (viewBox 120×120). Segments drawn clockwise from 12 o'clock in legend order.
+  const C = 60; const R = 56; const r = 40; const MIN_DEG = 2.5; // tiny groups get a sliver so they stay visible; legend has true figures
+  const shown = groups.filter((g) => g.count > 0);
+  const raw = shown.map((g) => (g.count / total) * 360);
+  const boost = raw.reduce((s, d) => s + Math.max(0, MIN_DEG - d), 0);
+  const big = raw.reduce((s, d) => s + (d > MIN_DEG ? d : 0), 0);
+  const degs = raw.map((d) => (d < MIN_DEG ? MIN_DEG : d - (boost * d) / big));
+  const pt = (rad, deg) => { const a = ((deg - 90) * Math.PI) / 180; return `${(C + rad * Math.cos(a)).toFixed(3)} ${(C + rad * Math.sin(a)).toFixed(3)}`; };
+  let start = 0;
+  const paths = shown.map((g, i) => {
+    const end = start + degs[i]; const large = degs[i] > 180 ? 1 : 0;
+    const d = shown.length === 1
+      ? `M ${pt(R, 0)} A ${R} ${R} 0 1 1 ${pt(R, 359.99)} L ${pt(r, 359.99)} A ${r} ${r} 0 1 0 ${pt(r, 0)} Z`
+      : `M ${pt(R, start)} A ${R} ${R} 0 ${large} 1 ${pt(R, end)} L ${pt(r, end)} A ${r} ${r} 0 ${large} 0 ${pt(r, start)} Z`;
+    const mid = start + degs[i] / 2; start = end;
+    const slot = groups.indexOf(g) + 1; // colour follows the group, not its rank
+    return `<path class="seg series-${slot}" data-key="${g.key}" data-mid="${mid}" d="${d}"><title>${esc(g.label)}: ${g.count.toLocaleString()} (${pctText(g.count, total)})</title></path>`;
+  });
+  svg.innerHTML = `<title id="donutTitle">Membership by status</title>${paths.join('')}`;
+
+  $('#statsLegend').innerHTML = groups.map((g, i) => `
+    <li tabindex="0" role="button" aria-pressed="false" data-key="${g.key}" title="${esc(g.detail)}">
+      <span class="swatch series-${i + 1}" aria-hidden="true"></span>
+      <span class="lg-label">${esc(g.label)}</span>
+      <span class="lg-count">${g.count.toLocaleString()}</span>
+      <span class="lg-pct">${pctText(g.count, total)}</span>
+    </li>`).join('');
+
+  const focus = (key) => {
+    svg.classList.toggle('has-focus', Boolean(key));
+    svg.querySelectorAll('.seg').forEach((p) => p.classList.toggle('on', p.dataset.key === key));
+    $('#statsLegend').querySelectorAll('li').forEach((li) => li.classList.toggle('on', li.dataset.key === key));
+    const g = groups.find((x) => x.key === key); const seg = key && svg.querySelector(`.seg[data-key="${key}"]`);
+    if (!g || !seg) { tip.hidden = true; return; }
+    tip.innerHTML = `<strong>${esc(g.label)}</strong><span>${g.count.toLocaleString()} · ${pctText(g.count, total)}</span>`;
+    const a = ((Number(seg.dataset.mid) - 90) * Math.PI) / 180; const box = svg.getBoundingClientRect(); const s = box.width / 120;
+    tip.style.left = `${(C + (R + 6) * Math.cos(a)) * s}px`; tip.style.top = `${(C + (R + 6) * Math.sin(a)) * s}px`;
+    tip.classList.toggle('left', Math.cos(a) < 0); tip.hidden = false;
+  };
+  svg.querySelectorAll('.seg').forEach((p) => {
+    p.addEventListener('pointerenter', () => focus(p.dataset.key)); p.addEventListener('pointerleave', () => focus(null));
+    p.addEventListener('click', () => setGroup(p.dataset.key));
+  });
+  $('#statsLegend').querySelectorAll('li').forEach((li) => {
+    li.addEventListener('click', () => setGroup(li.dataset.key));
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setGroup(li.dataset.key); } });
+    li.addEventListener('pointerenter', () => focus(li.dataset.key)); li.addEventListener('pointerleave', () => focus(null));
+    li.addEventListener('focus', () => focus(li.dataset.key)); li.addEventListener('blur', () => focus(null));
+  });
+  if (state.group && !groups.some((g) => g.key === state.group && g.count)) state.group = null;
+  markSelected(); renderList();
+}
+
+function setupStatsToggle() {
+  const btn = $('#statsToggle'); const body = $('#statsBody');
+  const apply = (open) => { body.hidden = !open; btn.textContent = open ? 'Hide' : 'Show'; btn.setAttribute('aria-expanded', String(open)); $('#stats').classList.toggle('collapsed', !open); };
+  let open = true; try { open = localStorage.getItem('harbour.stats') !== 'hidden'; } catch { /* storage unavailable */ }
+  apply(open);
+  btn.addEventListener('click', () => { open = !open; apply(open); try { localStorage.setItem('harbour.stats', open ? 'shown' : 'hidden'); } catch { /* ignore */ } });
+}
+
+// ---------- detail ----------
+const currentId = () => { const m = location.hash.match(/^#\/person\/(\d+)/); return m ? Number(m[1]) : null; };
+
+function field(label, value) { return value ? `<div class="field"><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>` : ''; }
+
+// ---------- files ----------
+const FILE_EXT = ['pdf', 'jpg', 'jpeg', 'png', 'heic', 'heif', 'tif', 'tiff', 'doc', 'docx'];
+const MAX_FILE = 25 * 1024 * 1024;
+const PREVIEW = new Set(['application/pdf', 'image/jpeg', 'image/png']);
+const fileSize = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+const fileKind = (t) => ({ 'application/pdf': 'PDF', 'image/jpeg': 'JPG', 'image/png': 'PNG', 'image/heic': 'HEIC', 'image/tiff': 'TIFF', 'application/msword': 'DOC' }[t] || (t.includes('word') ? 'DOCX' : 'FILE'));
+
+function filesSection(p, files) {
+  const canUpload = can('Admin') && !p.DeletedAt;
+  return `<section id="filesSection"><h3>Files <span class="count">${files.length}</span></h3>
+    ${files.length ? `<ul class="files">${files.map((f) => `<li>
+      <span class="thumb file-kind" aria-hidden="true">${fileKind(f.type)}</span>
+      <div class="file-main"><span class="file-name">${esc(f.name)}</span>
+        ${f.description ? `<span>${esc(f.description)}</span>` : ''}
+        <span class="muted small">${esc([fileSize(f.size), `added ${nzDate(f.uploaded)}`, f.uploadedBy].filter(Boolean).join(' · '))}</span></div>
+      <div class="file-actions">
+        ${PREVIEW.has(f.type) ? `<a class="button" href="/api/files/${f.id}" target="_blank" rel="noopener">Open</a>` : ''}
+        <a class="button" href="/api/files/${f.id}?download=1">Download</a>
+        ${can('Admin') ? `<button type="button" class="button button-quiet file-delete" data-id="${f.id}" data-name="${esc(f.name)}" aria-label="Delete ${esc(f.name)}">Delete</button>` : ''}
+      </div></li>`).join('')}</ul>` : '<p class="muted">No files yet.</p>'}
+    ${canUpload ? `<form id="uploadForm" class="upload">
+      <label class="drop" id="dropZone"><input type="file" id="fileInput" multiple accept=".${FILE_EXT.join(',.')}">
+        <strong>Choose files</strong> or drag them here
+        <span class="muted small">PDF, JPG, PNG, HEIC, TIFF or Word · up to 25 MB each</span></label>
+      <ul id="pendingFiles" class="pending"></ul>
+      <div class="upload-row" id="uploadRow" hidden>
+        <input type="text" id="fileDescription" maxlength="200" placeholder="Description (optional), e.g. Birth certificate" aria-label="Description">
+        <button type="submit" class="button button-primary" id="uploadBtn">Upload</button>
+      </div>
+      <p id="uploadError" class="form-error" role="alert" hidden></p>
+    </form>` : ''}
+  </section>`;
+}
+
+function wireFiles(p) {
+  document.querySelectorAll('.file-delete').forEach((btn) => btn.addEventListener('click', async () => {
+    if (!(await confirmAction(`Delete ${btn.dataset.name}?`, 'The file will be removed from this profile. It can be recovered by an Azure administrator for 30 days.', 'Delete'))) return;
+    try { await api(`/api/files/${btn.dataset.id}`, { method: 'DELETE' }); toast('File deleted.'); route(); } catch (e) { toast(e.message, true); }
+  }));
+  const form = $('#uploadForm'); if (!form) return;
+  let chosen = [];
+  const err = (m) => { $('#uploadError').textContent = m; $('#uploadError').hidden = !m; };
+  const show = () => {
+    $('#pendingFiles').innerHTML = chosen.map((f, i) => `<li><span>${esc(f.name)}</span><span class="muted small">${fileSize(f.size)}</span>
+      <button type="button" class="button button-quiet" data-i="${i}" aria-label="Remove ${esc(f.name)}">×</button></li>`).join('');
+    $('#pendingFiles').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { chosen.splice(Number(b.dataset.i), 1); show(); }));
+    $('#uploadRow').hidden = !chosen.length;
+    $('#uploadBtn').textContent = chosen.length > 1 ? `Upload ${chosen.length} files` : 'Upload';
+  };
+  const add = (list) => {
+    const bad = [];
+    for (const f of list) {
+      const ext = f.name.split('.').pop().toLowerCase();
+      if (!FILE_EXT.includes(ext)) bad.push(`${f.name} isn't a supported type.`);
+      else if (f.size > MAX_FILE) bad.push(`${f.name} is larger than 25 MB.`);
+      else if (!f.size) bad.push(`${f.name} is empty.`);
+      else chosen.push(f);
+    }
+    err(bad.join(' ')); show();
+  };
+  $('#fileInput').addEventListener('change', (e) => { add(e.target.files); e.target.value = ''; });
+  const zone = $('#dropZone');
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); add(e.dataTransfer.files); });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault(); if (!chosen.length) return;
+    const btn = $('#uploadBtn'); btn.disabled = true; err('');
+    const description = $('#fileDescription').value.trim();
+    const failed = []; let done = 0;
+    for (const f of chosen) {
+      btn.innerHTML = `<span class="spinner spinner-sm spinner-light" aria-hidden="true"></span>Uploading ${done + 1} of ${chosen.length}…`;
+      try {
+        await api(`/api/people/${p.ApplicantID}/files`, { method: 'POST', body: f,
+          headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(f.name), ...(description ? { 'X-File-Description': encodeURIComponent(description) } : {}) } });
+        done++;
+      } catch (ex) { failed.push(`${f.name}: ${ex.message}`); }
+    }
+    if (done) toast(`${done} file${done === 1 ? '' : 's'} uploaded.`);
+    if (failed.length) { btn.disabled = false; chosen = chosen.filter((f) => failed.some((m) => m.startsWith(`${f.name}:`))); show(); err(failed.join(' ')); }
+    if (done) { const keep = failed.length ? $('#uploadError').textContent : ''; await route(); if (keep) { $('#uploadError').textContent = keep; $('#uploadError').hidden = false; } }
+  });
+}
+
+function renderProfile({ person: p, links, attachments, notes, files = [] }) {
+  const a = age(p.DOB, p.Deceased ? p.DeceasedDate : null);
+  const status = state.statuses.find((s) => s.id === p.ApplicantStatusID)?.label;
+  const address = [p.Address0, p.Address1, p.Address2, p.Address3].filter(Boolean).join('\n');
+  const allNotes = [p.Notes, ...notes.map((n) => n.text)].filter(Boolean);
+  $('#detail').innerHTML = `
+    <div class="detail-head">
+      <a href="#/" class="back">← People</a>
+      ${p.DeletedAt ? `<div class="banner">Archived ${esc(nzDate(String(p.DeletedAt).slice(0, 10)))}${p.DeletedBy ? ` by ${esc(p.DeletedBy)}` : ''}. Hidden from the people list.
+        ${can('Admin') ? '<button class="button" id="restoreBtn">Restore</button>' : ''}</div>` : ''}
+      <div class="title-row">
+        <div>
+          <h2>${esc(fullName(p))}</h2>
+          <p class="muted">${esc([p.DOB ? `Born ${nzDate(p.DOB)}` : 'No date of birth', a !== null ? `${p.Deceased ? 'aged' : 'age'} ${a}` : null].filter(Boolean).join(' · '))}
+            ${status ? `<span class="tag tag-status">${esc(status)}</span>` : ''}${p.Deceased ? `<span class="tag">Deceased${p.DeceasedDate ? ` ${esc(nzDate(p.DeceasedDate))}` : ''}</span>` : ''}</p>
+        </div>
+        ${can('Editor') && !p.DeletedAt ? `<a class="button button-primary" href="#/person/${p.ApplicantID}/edit">Edit</a>` : ''}
+      </div>
+    </div>
+    <div class="detail-body">
+      <section><h3>Contact details</h3>
+        <dl class="fields">
+          ${field('Address', address)}${field('Phone', p.PhoneNumber)}${field('Mobile', p.Mobile)}${field('Email', p.Email)}${field('Gender', { F: 'Female', M: 'Male' }[String(p.Gender).toUpperCase()] || p.Gender)}${field('Record ID', String(p.ApplicantID))}
+        </dl>
+        ${!address && !p.PhoneNumber && !p.Mobile && !p.Email ? '<p class="muted">No contact details recorded.</p>' : ''}
+      </section>
+      <section><h3>Whānau links <span class="count">${links.length}</span></h3>
+        ${links.length ? `<ul class="links">${links.map((l) => `<li><a href="#/person/${l.id}">${esc(fullName(l))}</a>
+          <span class="muted">${esc(l.kind)}${l.dob ? ` · ${esc(nzDate(l.dob))}` : ''}</span></li>`).join('')}</ul>` : '<p class="muted">No linked whānau.</p>'}
+      </section>
+      <section><h3>Notes</h3>
+        ${allNotes.length ? allNotes.map((n) => `<p class="note">${esc(n)}</p>`).join('') : '<p class="muted">No notes.</p>'}
+      </section>
+      ${filesSection(p, files)}
+      ${attachments.length ? `<section><h3>Original Access attachments <span class="count">${attachments.length}</span></h3>
+        ${attachments.length ? `<ul class="attachments">${attachments.map((x) => `<li><span>${esc(x.description || 'Attachment')}</span>
+          <span class="muted">${esc(nzDate(x.added))}</span><code>${esc(x.path)}</code></li>`).join('')}</ul>
+          <p class="muted small">These files weren't moved to Harbour; the path shows where the original was stored. Upload a copy above if it's needed.</p>` : ''}
+      </section>` : ''}
+      ${can('Admin') && !p.DeletedAt ? `<section class="danger"><h3>Archive person</h3>
+        <p class="muted">Removes ${esc(fullName(p))} from the people list. Admins can restore them later from Archived.</p>
+        <button class="button button-danger" id="archiveBtn">Archive person</button></section>` : ''}
+    </div>`;
+  wireFiles(p);
+  $('#archiveBtn')?.addEventListener('click', async () => {
+    if (!(await confirmAction(`Archive ${fullName(p)}?`, 'They will no longer appear in the people list. An admin can restore them from Archived.', 'Archive'))) return;
+    try { await api(`/api/people/${p.ApplicantID}`, { method: 'DELETE' }); toast(`${fullName(p)} archived.`); location.hash = '#/'; await loadPeople(); }
+    catch (e) { toast(e.message, true); }
+  });
+  $('#restoreBtn')?.addEventListener('click', async () => {
+    try { await api(`/api/people/${p.ApplicantID}/restore`, { method: 'POST' }); toast(`${fullName(p)} restored.`); await loadPeople(); route(); }
+    catch (e) { toast(e.message, true); }
+  });
+}
+
+// ---------- form ----------
+const REQ = '<abbr class="req" title="Required">*</abbr>';
+function input(name, label, value, { type = 'text', max, cls = '', req = false } = {}) {
+  return `<label class="${cls}"><span>${esc(label)}${req ? REQ : ''}</span><input name="${name}" type="${type}" value="${esc(value)}"${max ? ` maxlength="${max}"` : ''}${type === 'date' ? ` max="${new Date().toISOString().slice(0, 10)}"` : ''}></label>`;
+}
+
+function renderForm(p) {
+  const isNew = !p;
+  p ??= {};
+  const genders = ['', 'F', 'M']; if (p.Gender && !genders.includes(p.Gender)) genders.push(p.Gender);
+  // New people must be complete. Old records may be incomplete: say what's missing rather than blocking the save.
+  const contactCols = ['Address0', 'Address1', 'Address2', 'Address3', 'PhoneNumber', 'Mobile', 'Email'];
+  const gaps = isNew ? [] : [['FirstName', 'first name'], ['LastName', 'last name'], ['DOB', 'date of birth'], ['ApplicantStatusID', 'status']]
+    .filter(([c]) => p[c] == null || p[c] === '').map(([, l]) => l)
+    .concat(!p.Deceased && !contactCols.some((c) => p[c]) ? ['contact details'] : []);
+  const req = (col) => isNew || (p[col] != null && p[col] !== '');
+  $('#detail').innerHTML = `
+    <div class="detail-head">
+      <a href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}" class="back">← Cancel</a>
+      <h2>${isNew ? 'Add person' : `Edit ${esc(fullName(p))}`}</h2>
+    </div>
+    <form id="personForm" class="detail-body form" novalidate>
+      ${gaps.length ? `<p class="form-note">This record is missing: ${esc(gaps.join(', '))}. Add them if you can. You can still save other changes without them.</p>` : ''}
+      <div id="formError" class="form-error" role="alert" tabindex="-1" hidden></div>
+      <fieldset><legend>Name</legend>
+        <div class="grid3">${input('FirstName', 'First name', p.FirstName, { max: 100, req: req('FirstName') })}${input('MiddleNames', 'Middle names', p.MiddleNames, { max: 120 })}${input('LastName', 'Last name', p.LastName, { max: 100, req: req('LastName') })}</div>
+      </fieldset>
+      <fieldset><legend>Details</legend>
+        <div class="grid3">
+          ${input('DOB', 'Date of birth', p.DOB, { type: 'date', req: req('DOB') })}
+          <label><span>Gender</span><select name="Gender">${genders.map((g) => `<option value="${esc(g)}"${g === (p.Gender || '') ? ' selected' : ''}>${{ '': 'Not recorded', F: 'Female', M: 'Male' }[g] ?? esc(g)}</option>`).join('')}</select></label>
+          <label><span>Status${req('ApplicantStatusID') ? REQ : ''}</span><select name="ApplicantStatusID"><option value="">Not set</option>${state.statuses.map((s) => `<option value="${s.id}"${s.id === p.ApplicantStatusID ? ' selected' : ''}>${esc(s.label)}</option>`).join('')}</select></label>
+        </div>
+        <div class="grid3">
+          <label class="check"><input type="checkbox" name="Deceased"${p.Deceased ? ' checked' : ''}> Deceased</label>
+          ${input('DeceasedDate', 'Date of death', p.DeceasedDate, { type: 'date', cls: 'deceased-date' })}
+        </div>
+      </fieldset>
+      <fieldset><legend>Contact</legend>
+        ${isNew || contactCols.some((c) => p[c]) ? '<p class="muted small contact-hint">Enter at least one of address, phone, mobile or email (not needed if deceased).</p>' : ''}
+        <div class="grid2">
+          ${input('Address0', 'Address line 1', p.Address0, { max: 100 })}${input('Address1', 'Address line 2', p.Address1, { max: 100 })}
+          ${input('Address2', 'Suburb / town', p.Address2, { max: 100 })}${input('Address3', 'City / postcode', p.Address3, { max: 100 })}
+        </div>
+        <div class="grid3">${input('PhoneNumber', 'Phone', p.PhoneNumber, { type: 'tel', max: 40 })}${input('Mobile', 'Mobile', p.Mobile, { type: 'tel', max: 40 })}${input('Email', 'Email', p.Email, { type: 'email', max: 200 })}</div>
+      </fieldset>
+      <fieldset><legend>Notes</legend>
+        <label><span class="sr-only">Notes</span><textarea name="Notes" rows="5" maxlength="20000">${esc(p.Notes)}</textarea></label>
+      </fieldset>
+      <div class="actions">
+        <a class="button" href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}">Cancel</a>
+        <button class="button button-primary" type="submit">${isNew ? 'Add person' : 'Save changes'}</button>
+      </div>
+    </form>`;
+  const form = $('#personForm');
+  const syncDeceased = () => { form.querySelector('.deceased-date').hidden = !form.Deceased.checked; };
+  form.Deceased.addEventListener('change', syncDeceased); syncDeceased();
+  form.querySelector('input').focus();
+  const showErrors = (html, fields = []) => {
+    form.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+    fields.forEach((f) => form.elements[f]?.setAttribute('aria-invalid', 'true'));
+    const box = $('#formError'); box.innerHTML = html; box.hidden = !html;
+    if (html) { box.scrollIntoView({ block: 'nearest' }); box.focus({ preventScroll: true }); }
+  };
+  form.addEventListener('input', (e) => { if (e.target.hasAttribute('aria-invalid')) e.target.removeAttribute('aria-invalid'); });
+  const save = async (confirmDuplicate = false) => {
+    const data = Object.fromEntries(new FormData(form)); data.Deceased = form.Deceased.checked;
+    if (!isNew) data.Version = p.Version;
+    if (confirmDuplicate) data.confirmDuplicate = true;
+    const btn = form.querySelector('[type=submit]'); btn.disabled = true;
+    try {
+      const { id } = await api(isNew ? '/api/people' : `/api/people/${p.ApplicantID}`, { method: isNew ? 'POST' : 'PUT', body: JSON.stringify(data) });
+      toast(isNew ? 'Person added.' : 'Changes saved.');
+      await loadPeople(); location.hash = `#/person/${id}`;
+    } catch (err) {
+      btn.disabled = false;
+      const d = err.data || {};
+      if (d.duplicates?.length) {
+        showErrors(`<p><strong>${esc(err.message)}</strong> Check this isn't the same person:</p>
+          <ul>${d.duplicates.map((x) => `<li><a href="#/person/${x.id}" target="_blank" rel="noopener">${esc(fullName(x))}</a>, born ${esc(nzDate(x.dob))}${x.archived ? ' (archived)' : ''}</li>`).join('')}</ul>
+          <button type="button" class="button" id="addAnyway">They're a different person. Add anyway</button>`);
+        $('#addAnyway').addEventListener('click', () => save(true));
+      } else if (d.errors?.length > 1) {
+        showErrors(`<p><strong>Please fix the following:</strong></p><ul>${d.errors.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>`, d.fields);
+      } else showErrors(`<p>${esc(err.message)}</p>`, d.fields);
+    }
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); save(); });
+}
+
+// ---------- routing ----------
+async function route() {
+  const hash = location.hash;
+  document.body.classList.toggle('showing-detail', /^#\/(person|new)/.test(hash));
+  renderList();
+  if (hash === '#/new') { if (can('Editor')) renderForm(null); return; }
+  const id = currentId();
+  if (!id) { $('#detail').innerHTML = '<div class="empty"><p>Select a person to see their details.</p></div>'; return; }
+  $('#detail').innerHTML = '<div class="empty"><span class="spinner" aria-hidden="true"></span><p class="muted">Loading…</p></div>';
+  try {
+    const data = await api(`/api/people/${id}`);
+    if (currentId() !== id) return;
+    if (/\/edit$/.test(hash) && can('Editor') && !data.person.DeletedAt) renderForm(data.person); else renderProfile(data);
+    $('#detail').scrollTop = 0;
+  } catch (e) { $('#detail').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><a href="#/">Back to people</a></div>`; }
+}
+
+function hideLoader() { const l = $('#loader'); l.classList.add('done'); setTimeout(() => { l.hidden = true; }, 250); }
+
+async function start() {
+  try {
+    [state.me, { statuses: state.statuses }] = await Promise.all([api('/api/me'), api('/api/lookups')]);
+  } catch (e) { hideLoader(); $('#detail').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`; return; }
+  $('#loaderText').textContent = `Kia ora ${state.me.name?.split(' ')[0] || ''}, loading records…`.replace(' ,', ',');
+  $('#userName').textContent = state.me.name; $('#userRole').textContent = state.me.role;
+  $('#addButton').hidden = !can('Editor');
+  $('#exportLink').hidden = !can('Admin');
+  $('#archivedToggle').hidden = !can('Admin');
+  $('#addButton').addEventListener('click', () => { location.hash = '#/new'; });
+  $('#search').addEventListener('input', () => { state.shown = PAGE; renderList(); });
+  $('#sort').addEventListener('change', renderList);
+  $('#moreButton').addEventListener('click', () => { state.shown += PAGE; renderList(); });
+  $('#showArchived').addEventListener('change', async (e) => { state.archived = e.target.checked; if (state.archived) { state.group = null; markSelected(); } location.hash = '#/'; await loadPeople(); });
+  $('#groupFilterClear').addEventListener('click', () => setGroup(null));
+  window.addEventListener('hashchange', route);
+  setupStatsToggle();
+  try { await loadPeople(); } catch (e) { $('#peopleList').innerHTML = `<li class="none">${esc(e.message)}</li>`; $('#listCount').textContent = ''; }
+  hideLoader();
+  route();
+}
+start();

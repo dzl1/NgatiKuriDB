@@ -1,8 +1,22 @@
 {
-  "name": "harbour-access-viewer",
+  "name": "harbour",
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "dev": "node server.js"
+    "start": "node server.js",
+    "dev": "DEV_ROLES=Harbour.Admin DEV_USER=dev@localhost node server.js",
+    "migrate": "node migration/migrate.mjs"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.13.1",
+    "@azure/storage-blob": "^12.32.0",
+    "mssql": "^11.0.3"
+  },
+  "description": "Ngāti Kuri beneficiary records (Azure)",
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "mdb-reader": "^3.2.2"
   }
 }
