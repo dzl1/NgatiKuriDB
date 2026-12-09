@@ -12,11 +12,15 @@ Access is controlled by three security groups in Microsoft Entra ID (Ngāti Kuri
 |---|---|---|
 | Harbour Viewers | Viewer | Search and view people; open and download their files |
 | Harbour Editors | Editor | + add and edit people |
-| Harbour Admins | Admin | + archive/restore people, export CSV, upload and delete files |
+| Harbour Admins | Admin | + archive/restore people, export CSV, upload and delete files, manage who has access |
 
 Current members (Dec 2026): **Admins** — davel@, renee@ (Renee is the database administrator). **Editors** and **Viewers** — none yet. The lists are also kept in `infra/entra.sh`.
 
-To give someone access, add them to a group in the Entra admin centre (Groups → Harbour …), or add them to the list in `infra/entra.sh` and re-run it. They need to sign out and back in to pick up a new role.
+To give someone access, an Admin opens **Manage access** (top bar, `/admin`), searches for the staff member and chooses Viewer, Editor or Admin. The same page changes or removes access. Changes apply the next time that person signs in; someone already signed in keeps their old role until their session ends, so for an urgent removal also use *Revoke sessions* on the user in the Entra admin centre. Admins can't change their own access (so there is always at least one Admin), guests can't be added, and every change is recorded in `dbo.AuditLog` (TableName `Access`).
+
+How it works: the three groups sit in an Entra administrative unit, **Harbour access**. The app's managed identity is *Groups Administrator* for that unit only, so it can change those three groups and nothing else in the tenant. It also has Graph `User.ReadBasic.All` (read names and emails) for the staff search. Set up by `infra/entra.sh`; the group IDs are in app settings `GROUP_ADMINS`, `GROUP_EDITORS`, `GROUP_VIEWERS`.
+
+Groups can also still be edited directly in the Entra admin centre (Groups → Harbour …) or via the lists in `infra/entra.sh`.
 
 Sign-in permission (name, email) has been approved once for the whole organisation, so staff don't see a "needs admin approval" message. If that message ever reappears, a Global Admin can re-grant it under Enterprise applications → Harbour → Permissions → *Grant admin consent*.
 
@@ -53,7 +57,7 @@ Estimated running cost is about NZ$45–50/month (App Service B1, SQL Basic, SQL
 server.js            web server: serves public/, enforces sign-in, routes /api
 api.js               API (people list, profile, add, edit, archive, restore, export, stats, files),
                      validation rules + audit log
-public/              home page, app page, styles and browser code
+public/              home page, app page, admin (manage access) page, styles and browser code
 infra/provision.sh   creates the Azure resources (re-runnable)
 infra/entra.sh       creates groups, app registration, roles and sign-in (re-runnable)
 infra/apply-schema.sh  applies migration/schema.sql (briefly opens SQL to your IP, then closes it)

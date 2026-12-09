@@ -22,7 +22,7 @@ const ROLE_LEVEL = { 'Harbour.Viewer': 1, 'Harbour.Editor': 2, 'Harbour.Admin': 
 const ROLE_NAME = { 1: 'Viewer', 2: 'Editor', 3: 'Admin' };
 
 function currentUser(req) {
-  let name; let email; let roles = [];
+  let name; let email; let oid; let roles = [];
   if (IN_AZURE) {
     const header = req.headers['x-ms-client-principal'];
     if (!header) return null;
@@ -31,6 +31,7 @@ function currentUser(req) {
     const get = (...types) => claims.filter((c) => types.includes(c.typ)).map((c) => c.val);
     roles = get(p.role_typ, 'roles', 'http://schemas.microsoft.com/ws/2008/06/identity/claims/role');
     name = get('name')[0];
+    oid = get('http://schemas.microsoft.com/identity/claims/objectidentifier', 'oid')[0];
     email = get('preferred_username', p.name_typ)[0] || req.headers['x-ms-client-principal-name'];
   } else {
     if (!process.env.DEV_ROLES) return null;
@@ -39,7 +40,7 @@ function currentUser(req) {
     name = 'Local developer';
   }
   const level = Math.max(0, ...roles.map((r) => ROLE_LEVEL[r] || 0));
-  return { name: name || email, email, level, role: ROLE_NAME[level] || null };
+  return { name: name || email, email, oid, level, role: ROLE_NAME[level] || null };
 }
 
 function send(res, status, body, headers = {}) {
@@ -65,6 +66,12 @@ const server = http.createServer(async (req, res) => {
       if (!user) return send(res, 302, '', { Location: '/' });
       if (!user.level) return serveFile(res, path.join(PUBLIC, 'no-access.html'));
       return serveFile(res, path.join(PUBLIC, 'app.html'));
+    }
+    if (url.pathname === '/admin') {
+      if (!user) return send(res, 302, '', { Location: '/' });
+      if (!user.level) return serveFile(res, path.join(PUBLIC, 'no-access.html'));
+      if (user.level < 3) return send(res, 302, '', { Location: '/people' });
+      return serveFile(res, path.join(PUBLIC, 'admin.html'));
     }
     if (/^\/assets\/[\w.-]+$/.test(url.pathname)) return serveFile(res, path.join(PUBLIC, url.pathname));
     send(res, 404, 'Not found', { 'Content-Type': 'text/plain' });

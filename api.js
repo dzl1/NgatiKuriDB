@@ -104,6 +104,52 @@ const audit = (tx, user, action, id, before, after, table = 'Applicants') => new
   .input('before', before ? JSON.stringify(before) : null).input('after', after ? JSON.stringify(after) : null)
   .query('INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID, Before, After) VALUES (@by, @action, @table, @id, @before, @after)');
 
+// ---------- access management (Microsoft Graph, app's managed identity) ----------
+// The app may only change the three Harbour groups (Groups Administrator scoped to the "Harbour access"
+// administrative unit) and read basic staff profiles to search. See infra/entra.sh.
+const ROLE_GROUPS = () => ({ Admin: process.env.GROUP_ADMINS, Editor: process.env.GROUP_EDITORS, Viewer: process.env.GROUP_VIEWERS });
+const ROLE_ORDER = ['Admin', 'Editor', 'Viewer'];
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let graphCredential;
+async function graph(method, pathAndQuery, body, headers = {}) {
+  if (!Object.values(ROLE_GROUPS()).every(Boolean)) throw new HttpError(503, "Access management isn't set up yet.");
+  if (!graphCredential) { const { DefaultAzureCredential } = require('@azure/identity'); graphCredential = new DefaultAzureCredential(); }
+  const { token } = await graphCredential.getToken('https://graph.microsoft.com/.default');
+  const res = await fetch(`https://graph.microsoft.com/v1.0${pathAndQuery}`, { method,
+    headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+    body: body ? JSON.stringify(body) : undefined });
+  if (res.status === 204) return null;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(`Graph ${method} ${pathAndQuery.split('?')[0]}: ${res.status} ${data.error?.message || ''}`); e.status = res.status; e.graphMessage = data.error?.message || ''; throw e; }
+  return data;
+}
+async function groupMembers(groupId) {
+  const out = []; let next = `/groups/${groupId}/members/microsoft.graph.user?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=999`;
+  while (next) { const page = await graph('GET', next); out.push(...page.value); next = page['@odata.nextLink']?.replace('https://graph.microsoft.com/v1.0', ''); }
+  return out;
+}
+// Everyone with access, with their highest role (someone in two groups gets the higher one).
+async function accessList() {
+  const groups = ROLE_GROUPS(); const people = new Map();
+  for (const role of [...ROLE_ORDER].reverse()) {
+    for (const u of await groupMembers(groups[role])) {
+      const prev = people.get(u.id);
+      people.set(u.id, { id: u.id, name: u.displayName, email: u.mail || u.userPrincipalName, enabled: u.accountEnabled !== false, role, groups: [...(prev?.groups || []), role] });
+    }
+  }
+  return people;
+}
+async function setRole(userId, role) {
+  const groups = ROLE_GROUPS();
+  if (role) {
+    try { await graph('POST', `/groups/${groups[role]}/members/$ref`, { '@odata.id': `https://graph.microsoft.com/v1.0/directoryObjects/${userId}` }); }
+    catch (e) { if (!(e.status === 400 && /already exist/i.test(e.graphMessage))) throw e; }
+  }
+  for (const other of ROLE_ORDER.filter((r) => r !== role)) {
+    try { await graph('DELETE', `/groups/${groups[other]}/members/${userId}/$ref`); } catch (e) { if (e.status !== 404) throw e; }
+  }
+}
+
 // ---------- person files (Azure Blob Storage, reached with the app's managed identity) ----------
 const MAX_FILE = 25 * 1024 * 1024;
 let container;
@@ -292,6 +338,38 @@ const routes = [
     } };
   }],
 
+  ['GET', /^\/api\/access$/, ADMIN, async ({ user }) => {
+    const people = [...(await accessList()).values()].sort((x, y) => ROLE_ORDER.indexOf(x.role) - ROLE_ORDER.indexOf(y.role) || String(x.name).localeCompare(String(y.name)));
+    return { me: user.oid || null, people };
+  }],
+
+  // Search staff in the tenant (members only, no guests) to give them access.
+  ['GET', /^\/api\/access\/search$/, ADMIN, async ({ url }) => {
+    const q = (url.searchParams.get('q') || '').trim().slice(0, 64);
+    if (q.length < 2) return [];
+    const s = q.replace(/'/g, "''");
+    const filter = ['displayName', 'givenName', 'surname', 'mail', 'userPrincipalName'].map((f) => `startswith(${f},'${s}')`).join(' or ');
+    const r = await graph('GET', `/users?$filter=${encodeURIComponent(filter)}&$select=id,displayName,mail,userPrincipalName,userType,accountEnabled&$top=25`);
+    const current = await accessList();
+    return r.value.filter((u) => u.userType !== 'Guest' && u.accountEnabled !== false).slice(0, 10)
+      .map((u) => ({ id: u.id, name: u.displayName, email: u.mail || u.userPrincipalName, role: current.get(u.id)?.role || null }));
+  }],
+
+  // Set someone's role (Admin / Editor / Viewer), or remove their access with role null.
+  ['PUT', /^\/api\/access\/([0-9a-f-]{36})$/i, ADMIN, async ({ user, id, body }) => {
+    if (!GUID.test(id)) throw new HttpError(400, 'Invalid user.');
+    const role = body.role ?? null;
+    if (role !== null && !ROLE_ORDER.includes(role)) throw new HttpError(400, 'Choose Admin, Editor or Viewer.');
+    if (user.oid && id.toLowerCase() === user.oid.toLowerCase()) throw new HttpError(400, "You can't change your own access. Ask another admin.");
+    const target = await graph('GET', `/users/${id}?$select=id,displayName,mail,userPrincipalName,userType`).catch((e) => { if (e.status === 404) throw new HttpError(404, 'User not found.'); throw e; });
+    if (!user.oid && [target.mail, target.userPrincipalName].some((e) => e && e.toLowerCase() === String(user.email).toLowerCase())) throw new HttpError(400, "You can't change your own access. Ask another admin.");
+    if (target.userType === 'Guest') throw new HttpError(400, 'Only Ngāti Kuri staff accounts can be given access.');
+    const before = (await accessList()).get(id)?.role || null;
+    await setRole(id, role);
+    await audit(await db(), user, 'ACCESS', id, { role: before }, { role, name: target.displayName, email: target.mail || target.userPrincipalName }, 'Access');
+    return { id, role };
+  }],
+
   ['DELETE', /^\/api\/files\/(\d+)$/, ADMIN, async ({ user, id }) => {
     const f = await transaction(async (tx) => {
       const row = (await new sql.Request(tx).input('id', sql.Int, id)
@@ -382,7 +460,7 @@ async function handle(req, res, url, user, send) {
     if (req.method !== 'GET' && req.headers['x-harbour'] !== '1') throw new HttpError(403, 'Request blocked.');
     const match = url.pathname.match(re);
     const body = ['POST', 'PUT'].includes(req.method) && !opts.raw ? await readJson(req) : {};
-    const result = await fn({ user, url, body, req, id: match[1] ? Number(match[1]) : undefined });
+    const result = await fn({ user, url, body, req, id: match[1] === undefined ? undefined : /^\d+$/.test(match[1]) ? Number(match[1]) : match[1] });
     if (result?.file) return send(res, 200, result.file, result.headers);
     if (result?.csv !== undefined) {
       return send(res, 200, result.csv, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${result.filename}"`, 'Cache-Control': 'no-store' });
@@ -391,6 +469,7 @@ async function handle(req, res, url, user, send) {
   } catch (err) {
     if (err instanceof HttpError) return json(err.status, { error: err.message, ...err.extra });
     console.error('[harbour api]', req.method, url.pathname, err);
+    if (url.pathname.startsWith('/api/access')) return json(502, { error: "Couldn't reach Microsoft Entra to update access. Please try again." });
     json(500, { error: 'Something went wrong talking to the database. Please try again.' });
   }
 }

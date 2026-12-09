@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Harbour · Manage access</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=Manrope:wght@600;700&display=swap">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body class="app admin-page">
+  <header class="topbar">
+    <a class="brand" href="/people"><span class="brand-mark" aria-hidden="true">H</span>Harbour</a>
+    <div class="topbar-right">
+      <a class="button button-quiet" href="/people">← People</a>
+      <a class="button button-quiet" href="/.auth/logout?post_logout_redirect_uri=/">Sign out</a>
+    </div>
+  </header>
+
+  <main class="admin">
+    <div class="admin-head">
+      <h1>Manage access</h1>
+      <p class="muted">Choose who can use Harbour and what they can do. Changes apply the next time that person signs in.</p>
+    </div>
+
+    <dl class="role-guide">
+      <div><dt>Viewer</dt><dd>Search and view people; open and download files.</dd></div>
+      <div><dt>Editor</dt><dd>Everything a Viewer can do, plus add and edit people.</dd></div>
+      <div><dt>Admin</dt><dd>Everything an Editor can do, plus archive and restore, export CSV, upload and delete files, and manage access.</dd></div>
+    </dl>
+
+    <section class="admin-card" aria-labelledby="addHeading">
+      <h2 id="addHeading">Give someone access</h2>
+      <label class="sr-only" for="userSearch">Search Ngāti Kuri staff</label>
+      <input id="userSearch" type="search" placeholder="Search Ngāti Kuri staff by name or email" autocomplete="off">
+      <p id="searchStatus" class="muted small" aria-live="polite"></p>
+      <ul id="searchResults" class="access-list"></ul>
+    </section>
+
+    <section class="admin-card" aria-labelledby="peopleHeading">
+      <h2 id="peopleHeading">People with access <span id="peopleCount" class="count"></span></h2>
+      <div id="peopleBody"><p class="muted loading-line"><span class="spinner spinner-sm" aria-hidden="true"></span>Loading…</p></div>
+    </section>
+  </main>
+
+  <dialog id="confirmDialog">
+    <form method="dialog">
+      <h2 id="confirmTitle"></h2>
+      <p id="confirmText"></p>
+      <div class="actions">
+        <button value="cancel" class="button">Cancel</button>
+        <button value="ok" id="confirmOk" class="button button-danger"></button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script type="module" src="/assets/admin.js"></script>
+</body>
+</html>

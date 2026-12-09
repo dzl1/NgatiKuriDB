@@ -201,66 +201,87 @@ function filesSection(p, files) {
         ${can('Admin') ? `<button type="button" class="button button-quiet file-delete" data-id="${f.id}" data-name="${esc(f.name)}" aria-label="Delete ${esc(f.name)}">Delete</button>` : ''}
       </div></li>`).join('')}</ul>` : '<p class="muted">No files yet.</p>'}
     ${canUpload ? `<form id="uploadForm" class="upload">
-      <label class="drop" id="dropZone"><input type="file" id="fileInput" multiple accept=".${FILE_EXT.join(',.')}">
-        <strong>Choose files</strong> or drag them here
-        <span class="muted small">PDF, JPG, PNG, HEIC, TIFF or Word · up to 25 MB each</span></label>
-      <ul id="pendingFiles" class="pending"></ul>
+      ${pickerHtml()}
       <div class="upload-row" id="uploadRow" hidden>
         <input type="text" id="fileDescription" maxlength="200" placeholder="Description (optional), e.g. Birth certificate" aria-label="Description">
         <button type="submit" class="button button-primary" id="uploadBtn">Upload</button>
       </div>
-      <p id="uploadError" class="form-error" role="alert" hidden></p>
     </form>` : ''}
   </section>`;
 }
+
+// File chooser shared by the profile and the Add person form: validates type and size before anything is sent.
+const pickerHtml = () => `<div class="picker">
+  <label class="drop"><input type="file" multiple accept=".${FILE_EXT.join(',.')}">
+    <strong>Choose files</strong> or drag them here
+    <span class="muted small">PDF, JPG, PNG, HEIC, TIFF or Word · up to 25 MB each</span></label>
+  <ul class="pending"></ul>
+  <p class="form-error picker-error" role="alert" hidden></p></div>`;
+function filePicker(root, onChange = () => {}) {
+  let chosen = [];
+  const errBox = root.querySelector('.picker-error');
+  const error = (m) => { errBox.textContent = m || ''; errBox.hidden = !m; };
+  const list = root.querySelector('.pending');
+  const show = () => {
+    list.innerHTML = chosen.map((f, i) => `<li><span>${esc(f.name)}</span><span class="muted small">${fileSize(f.size)}</span>
+      <button type="button" class="button button-quiet" data-i="${i}" aria-label="Remove ${esc(f.name)}">×</button></li>`).join('');
+    list.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { chosen.splice(Number(b.dataset.i), 1); show(); }));
+    onChange(chosen);
+  };
+  const add = (files) => {
+    const bad = [];
+    for (const f of files) {
+      const ext = f.name.split('.').pop().toLowerCase();
+      if (!FILE_EXT.includes(ext)) bad.push(`${f.name} isn't a supported type.`);
+      else if (f.size > MAX_FILE) bad.push(`${f.name} is larger than 25 MB.`);
+      else if (!f.size) bad.push(`${f.name} is empty.`);
+      else if (!chosen.some((c) => c.name === f.name && c.size === f.size)) chosen.push(f);
+    }
+    error(bad.join(' ')); show();
+  };
+  const input = root.querySelector('input[type=file]');
+  input.addEventListener('change', () => { add(input.files); input.value = ''; });
+  const zone = root.querySelector('.drop');
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); add(e.dataTransfer.files); });
+  return { get files() { return chosen; }, set files(v) { chosen = [...v]; show(); }, error };
+}
+async function uploadFiles(personId, files, description, progress = () => {}) {
+  const failed = []; let done = 0;
+  for (const f of files) {
+    progress(done + failed.length + 1, files.length);
+    try {
+      await api(`/api/people/${personId}/files`, { method: 'POST', body: f,
+        headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(f.name), ...(description ? { 'X-File-Description': encodeURIComponent(description) } : {}) } });
+      done++;
+    } catch (ex) { failed.push({ file: f, message: ex.message }); }
+  }
+  return { done, failed };
+}
+const spinnerLabel = (text) => `<span class="spinner spinner-sm spinner-light" aria-hidden="true"></span>${esc(text)}`;
+
+// Files that failed to upload, carried across the profile refresh so they can be retried. { personId, files, message }
+let pendingRetry = null;
 
 function wireFiles(p) {
   document.querySelectorAll('.file-delete').forEach((btn) => btn.addEventListener('click', async () => {
     if (!(await confirmAction(`Delete ${btn.dataset.name}?`, 'The file will be removed from this profile. It can be recovered by an Azure administrator for 30 days.', 'Delete'))) return;
     try { await api(`/api/files/${btn.dataset.id}`, { method: 'DELETE' }); toast('File deleted.'); route(); } catch (e) { toast(e.message, true); }
   }));
-  const form = $('#uploadForm'); if (!form) return;
-  let chosen = [];
-  const err = (m) => { $('#uploadError').textContent = m; $('#uploadError').hidden = !m; };
-  const show = () => {
-    $('#pendingFiles').innerHTML = chosen.map((f, i) => `<li><span>${esc(f.name)}</span><span class="muted small">${fileSize(f.size)}</span>
-      <button type="button" class="button button-quiet" data-i="${i}" aria-label="Remove ${esc(f.name)}">×</button></li>`).join('');
-    $('#pendingFiles').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { chosen.splice(Number(b.dataset.i), 1); show(); }));
-    $('#uploadRow').hidden = !chosen.length;
-    $('#uploadBtn').textContent = chosen.length > 1 ? `Upload ${chosen.length} files` : 'Upload';
-  };
-  const add = (list) => {
-    const bad = [];
-    for (const f of list) {
-      const ext = f.name.split('.').pop().toLowerCase();
-      if (!FILE_EXT.includes(ext)) bad.push(`${f.name} isn't a supported type.`);
-      else if (f.size > MAX_FILE) bad.push(`${f.name} is larger than 25 MB.`);
-      else if (!f.size) bad.push(`${f.name} is empty.`);
-      else chosen.push(f);
-    }
-    err(bad.join(' ')); show();
-  };
-  $('#fileInput').addEventListener('change', (e) => { add(e.target.files); e.target.value = ''; });
-  const zone = $('#dropZone');
-  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
-  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
-  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); add(e.dataTransfer.files); });
+  const form = $('#uploadForm'); if (!form) { pendingRetry = null; return; }
+  const btn = $('#uploadBtn');
+  const picker = filePicker(form, (files) => { $('#uploadRow').hidden = !files.length; btn.textContent = files.length > 1 ? `Upload ${files.length} files` : 'Upload'; });
+  if (pendingRetry?.personId === p.ApplicantID) { picker.files = pendingRetry.files; picker.error(pendingRetry.message); }
+  pendingRetry = null;
   form.addEventListener('submit', async (e) => {
-    e.preventDefault(); if (!chosen.length) return;
-    const btn = $('#uploadBtn'); btn.disabled = true; err('');
-    const description = $('#fileDescription').value.trim();
-    const failed = []; let done = 0;
-    for (const f of chosen) {
-      btn.innerHTML = `<span class="spinner spinner-sm spinner-light" aria-hidden="true"></span>Uploading ${done + 1} of ${chosen.length}…`;
-      try {
-        await api(`/api/people/${p.ApplicantID}/files`, { method: 'POST', body: f,
-          headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(f.name), ...(description ? { 'X-File-Description': encodeURIComponent(description) } : {}) } });
-        done++;
-      } catch (ex) { failed.push(`${f.name}: ${ex.message}`); }
-    }
+    e.preventDefault(); if (!picker.files.length) return;
+    btn.disabled = true; picker.error('');
+    const { done, failed } = await uploadFiles(p.ApplicantID, picker.files, $('#fileDescription').value.trim(),
+      (n, total) => { btn.innerHTML = spinnerLabel(`Uploading ${n} of ${total}…`); });
     if (done) toast(`${done} file${done === 1 ? '' : 's'} uploaded.`);
-    if (failed.length) { btn.disabled = false; chosen = chosen.filter((f) => failed.some((m) => m.startsWith(`${f.name}:`))); show(); err(failed.join(' ')); }
-    if (done) { const keep = failed.length ? $('#uploadError').textContent : ''; await route(); if (keep) { $('#uploadError').textContent = keep; $('#uploadError').hidden = false; } }
+    if (failed.length) pendingRetry = { personId: p.ApplicantID, files: failed.map((f) => f.file), message: failed.map((f) => `${f.file.name}: ${f.message}`).join(' ') };
+    await route();
   });
 }
 
@@ -368,6 +389,11 @@ function renderForm(p) {
       <fieldset><legend>Notes</legend>
         <label><span class="sr-only">Notes</span><textarea name="Notes" rows="5" maxlength="20000">${esc(p.Notes)}</textarea></label>
       </fieldset>
+      ${isNew && can('Admin') ? `<fieldset id="newFiles"><legend>Files <span class="muted small">(optional)</span></legend>
+        <p class="muted small">Birth certificates, application forms, photos and so on. They're uploaded once the person has been added.</p>
+        ${pickerHtml()}
+        <label class="new-files-desc" hidden><span>Description for these files (optional)</span><input type="text" id="newFilesDescription" maxlength="200" placeholder="e.g. Birth certificate"></label>
+      </fieldset>` : ''}
       <div class="actions">
         <a class="button" href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}">Cancel</a>
         <button class="button button-primary" type="submit">${isNew ? 'Add person' : 'Save changes'}</button>
@@ -384,17 +410,31 @@ function renderForm(p) {
     if (html) { box.scrollIntoView({ block: 'nearest' }); box.focus({ preventScroll: true }); }
   };
   form.addEventListener('input', (e) => { if (e.target.hasAttribute('aria-invalid')) e.target.removeAttribute('aria-invalid'); });
+  const submitLabel = isNew ? 'Add person' : 'Save changes';
+  const newFiles = $('#newFiles') && filePicker($('#newFiles'), (files) => {
+    $('#newFiles .new-files-desc').hidden = !files.length;
+    form.querySelector('[type=submit]').textContent = files.length ? `Add person and upload ${files.length} file${files.length === 1 ? '' : 's'}` : submitLabel;
+  });
   const save = async (confirmDuplicate = false) => {
     const data = Object.fromEntries(new FormData(form)); data.Deceased = form.Deceased.checked;
     if (!isNew) data.Version = p.Version;
     if (confirmDuplicate) data.confirmDuplicate = true;
     const btn = form.querySelector('[type=submit]'); btn.disabled = true;
     try {
+      btn.innerHTML = spinnerLabel(isNew ? 'Adding person…' : 'Saving…');
       const { id } = await api(isNew ? '/api/people' : `/api/people/${p.ApplicantID}`, { method: isNew ? 'POST' : 'PUT', body: JSON.stringify(data) });
-      toast(isNew ? 'Person added.' : 'Changes saved.');
+      if (newFiles?.files.length) {
+        // The person now exists, so a failed upload doesn't undo them: failed files wait on their profile to be retried.
+        const { done, failed } = await uploadFiles(id, newFiles.files, $('#newFilesDescription').value.trim(),
+          (n, total) => { btn.innerHTML = spinnerLabel(`Uploading file ${n} of ${total}…`); });
+        if (failed.length) {
+          pendingRetry = { personId: id, files: failed.map((f) => f.file), message: failed.map((f) => `${f.file.name}: ${f.message}`).join(' ') };
+          toast(`Person added${done ? ` with ${done} file${done === 1 ? '' : 's'}` : ''}, but ${failed.length} file${failed.length === 1 ? '' : 's'} couldn't be uploaded. Try again below.`, true);
+        } else toast(`Person added with ${done} file${done === 1 ? '' : 's'}.`);
+      } else toast(isNew ? 'Person added.' : 'Changes saved.');
       await loadPeople(); location.hash = `#/person/${id}`;
     } catch (err) {
-      btn.disabled = false;
+      btn.disabled = false; btn.textContent = newFiles?.files.length ? `Add person and upload ${newFiles.files.length} file${newFiles.files.length === 1 ? '' : 's'}` : submitLabel;
       const d = err.data || {};
       if (d.duplicates?.length) {
         showErrors(`<p><strong>${esc(err.message)}</strong> Check this isn't the same person:</p>
@@ -436,6 +476,7 @@ async function start() {
   $('#userName').textContent = state.me.name; $('#userRole').textContent = state.me.role;
   $('#addButton').hidden = !can('Editor');
   $('#exportLink').hidden = !can('Admin');
+  $('#accessLink').hidden = !can('Admin');
   $('#archivedToggle').hidden = !can('Admin');
   $('#addButton').addEventListener('click', () => { location.hash = '#/new'; });
   $('#search').addEventListener('input', () => { state.shown = PAGE; renderList(); });

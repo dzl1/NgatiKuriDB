@@ -87,5 +87,37 @@ az webapp auth microsoft update -g "$RG" -n "$APP" --client-id "$APP_ID" \
 az webapp auth update -g "$RG" -n "$APP" --enabled true --require-https true \
   --unauthenticated-client-action AllowAnonymous --redirect-provider azureactivedirectory -o none
 
+step "Organisation-wide consent for sign-in (openid profile email), so staff aren't asked for admin approval"
+GRAPH_SP=$(az rest --method get --url "https://graph.microsoft.com/v1.0/servicePrincipals?\$filter=appId eq '00000003-0000-0000-c000-000000000000'&\$select=id" --query "value[0].id" -o tsv)
+az ad app permission add --id "$APP_ID" --api 00000003-0000-0000-c000-000000000000 --api-permissions \
+  37f7f235-527c-4136-accd-4a02d197296e=Scope 14dad69e-099b-42c9-810b-d002981feec1=Scope 64a6cdd6-aeab-4d8a-ae8d-0e6ea6a5aa1e=Scope -o none 2>/dev/null || true
+[ -n "$(az rest --method get --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId eq '$SP_ID' and consentType eq 'AllPrincipals'" --query "value[0].id" -o tsv)" ] || \
+  az rest --method post --url https://graph.microsoft.com/v1.0/oauth2PermissionGrants --headers Content-Type=application/json \
+    --body "{\"clientId\":\"$SP_ID\",\"consentType\":\"AllPrincipals\",\"resourceId\":\"$GRAPH_SP\",\"scope\":\"openid profile email\"}" -o none
+
+step "Let the app manage ONLY the three Harbour groups (admin page)"
+# The groups go in an administrative unit; the app's managed identity is Groups Administrator for that unit only,
+# so it can change those groups' members and nothing else. It may also read basic staff profiles (name, email) to search.
+AU_NAME="Harbour access"
+AU_ID=$(az rest --method get --url "https://graph.microsoft.com/v1.0/directory/administrativeUnits?\$filter=displayName eq '$AU_NAME'&\$select=id" --query "value[0].id" -o tsv)
+[ -n "$AU_ID" ] || AU_ID=$(az rest --method post --url https://graph.microsoft.com/v1.0/directory/administrativeUnits --headers Content-Type=application/json \
+  --body "{\"displayName\":\"$AU_NAME\",\"description\":\"Groups that control access to Harbour. The Harbour app manages their members.\"}" --query id -o tsv)
+for G in "$G_ADMIN" "$G_EDIT" "$G_VIEW"; do
+  [ "$(az rest --method get --url "https://graph.microsoft.com/v1.0/directory/administrativeUnits/$AU_ID/members?\$select=id" --query "value[?id=='$G'] | length(@)" -o tsv)" != 0 ] || \
+    az rest --method post --url "https://graph.microsoft.com/v1.0/directory/administrativeUnits/$AU_ID/members/\$ref" --headers Content-Type=application/json \
+      --body "{\"@odata.id\":\"https://graph.microsoft.com/v1.0/groups/$G\"}" -o none
+done
+MI=$(az webapp identity show -g "$RG" -n "$APP" --query principalId -o tsv)
+GROUPS_ADMIN_ROLE=fdd7a751-b60b-444a-984c-02652fe8fa1c
+[ "$(az rest --method get --url "https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments?\$filter=principalId eq '$MI' and roleDefinitionId eq '$GROUPS_ADMIN_ROLE'" --query "value[?directoryScopeId=='/administrativeUnits/$AU_ID'] | length(@)" -o tsv)" != 0 ] || \
+  az rest --method post --url https://graph.microsoft.com/v1.0/roleManagement/directory/roleAssignments --headers Content-Type=application/json \
+    --body "{\"principalId\":\"$MI\",\"roleDefinitionId\":\"$GROUPS_ADMIN_ROLE\",\"directoryScopeId\":\"/administrativeUnits/$AU_ID\"}" -o none
+USER_READBASIC_ALL=97235f07-e226-4f63-ace3-39588e11d3a1
+[ "$(az rest --method get --url "https://graph.microsoft.com/v1.0/servicePrincipals/$MI/appRoleAssignments" --query "value[?appRoleId=='$USER_READBASIC_ALL'] | length(@)" -o tsv)" != 0 ] || \
+  az rest --method post --url "https://graph.microsoft.com/v1.0/servicePrincipals/$MI/appRoleAssignments" --headers Content-Type=application/json \
+    --body "{\"principalId\":\"$MI\",\"resourceId\":\"$GRAPH_SP\",\"appRoleId\":\"$USER_READBASIC_ALL\"}" -o none
+az webapp config appsettings set -g "$RG" -n "$APP" -o none --settings \
+  GROUP_ADMINS="$G_ADMIN" GROUP_EDITORS="$G_EDIT" GROUP_VIEWERS="$G_VIEW"
+
 echo
 echo "Done. App ID: $APP_ID"
