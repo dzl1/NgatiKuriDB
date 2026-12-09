@@ -36,6 +36,9 @@ function age(iso, until) {
   if (!iso) return null; const b = new Date(`${iso}T00:00:00`); const e = until ? new Date(`${until}T00:00:00`) : new Date();
   let a = e.getFullYear() - b.getFullYear(); if (e < new Date(e.getFullYear(), b.getMonth(), b.getDate())) a--; return a >= 0 && a < 130 ? a : null;
 }
+// Constituency codes from the old Access database (read-only in Harbour). A and B were always mailed as General.
+const CONSTITUENCY = { G: 'General', A: 'General', B: 'General', M: 'Muriwhenua', T: 'Ngāti Kuri Rohe' };
+const constituency = (code) => (code ? CONSTITUENCY[String(code).trim().toUpperCase()] || `Code ${String(code).trim()}` : '');
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
 // ---------- list ----------
@@ -307,7 +310,7 @@ function renderProfile({ person: p, links, attachments, notes, files = [] }) {
     <div class="detail-body">
       <section><h3>Contact details</h3>
         <dl class="fields">
-          ${field('Address', address)}${field('Phone', p.PhoneNumber)}${field('Mobile', p.Mobile)}${field('Email', p.Email)}${field('Gender', { F: 'Female', M: 'Male' }[String(p.Gender).toUpperCase()] || p.Gender)}${field('Record ID', String(p.ApplicantID))}
+          ${field('Address', address)}${field('Phone', p.PhoneNumber)}${field('Mobile', p.Mobile)}${field('Email', p.Email)}${field('Gender', { F: 'Female', M: 'Male' }[String(p.Gender).toUpperCase()] || p.Gender)}${field('Constituency', constituency(p.Constituency))}${field('Record ID', String(p.ApplicantID))}
         </dl>
         ${!address && !p.PhoneNumber && !p.Mobile && !p.Email ? '<p class="muted">No contact details recorded.</p>' : ''}
       </section>

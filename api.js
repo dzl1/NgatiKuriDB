@@ -197,7 +197,8 @@ const groupSql = (t = '') => `CASE WHEN ${t}Deceased = 1 THEN 'deceased' WHEN ${
   WHEN ${t}ApplicantStatusID = 2 THEN 'nonBeneficiary' ELSE 'other' END`;
 
 const PERSON_COLS = `ApplicantID, FirstName, MiddleNames, LastName, CONVERT(char(10), DOB, 23) AS DOB, Gender, Address0, Address1, Address2, Address3,
-  PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy`;
+  PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy,
+  Constituancy AS Constituency`;
 
 async function getPerson(reqOrTx, id) {
   const r = await new sql.Request(reqOrTx).input('id', sql.Int, id)
