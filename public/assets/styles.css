@@ -106,6 +106,31 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 .danger h3 { color: var(--danger); }
 .danger p { margin-bottom: 12px; }
 
+/* Whānau links */
+.link-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 28px; }
+.link-group { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.link-group h4 { font: 600 13px var(--font); color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin: 0; display: flex; align-items: center; gap: 6px; }
+.link-group .links { width: 100%; gap: 2px; }
+.link-group .links li, .link-results li { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; }
+.link-group .links li:nth-child(even), .link-results li:nth-child(even) { background: #fafaf7; }
+.link-main { display: flex; flex-direction: column; min-width: 0; }
+.link-main a, .link-main span:first-child { overflow-wrap: anywhere; }
+.link-group select, .link-results select { height: 32px; width: auto; font-size: 13px; padding: 0 8px; }
+.link-group .button, .link-results .button { height: 32px; padding: 0 10px; font-size: 13px; }
+.link-panel { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: #fbfbf8; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.link-panel > input { width: 100%; }
+.link-panel-head { width: 100%; display: flex; align-items: center; justify-content: space-between; }
+.link-panel-head h4 { font: 600 15px var(--display); margin: 0; }
+.link-results { list-style: none; margin: 0; padding: 0; width: 100%; }
+.link-type-field select { max-width: 280px; }
+#copyAddress { align-self: flex-start; }
+.form-error .use-existing { margin: 4px 0 0 6px; height: 30px; font-size: 13px; }
+@media (max-width: 760px) {
+  .link-groups { grid-template-columns: 1fr; }
+  .link-group .links li, .link-results li { grid-template-columns: 1fr auto; }
+  .link-group .links li .link-main, .link-results li .link-main { grid-column: 1 / -1; }
+}
+
 /* Files */
 .files { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .files li { display: grid; grid-template-columns: 48px 1fr auto; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 6px; }

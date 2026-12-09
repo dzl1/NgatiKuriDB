@@ -213,6 +213,35 @@ function authorize(user, level) {
   if (user.level < level) throw new HttpError(403, "You don't have permission to do that.");
 }
 
+// ---------- whānau links (dbo.ApplicantRelationships: one row = parent → child) ----------
+const LINK_TYPES = ['Birth', 'Whāngai', 'Adopted', 'Step'];
+const linkType = (t) => { const v = t ?? 'Birth'; if (!LINK_TYPES.includes(v)) throw new HttpError(400, 'Choose a relationship type: Birth, Whāngai, Adopted or Step.'); return v; };
+// Adds parent → child inside a transaction. Rejects self-links, duplicates and loops (a parent who is already the child's
+// descendant); asks before a third parent unless confirmed.
+async function addLink(tx, user, parentId, childId, type, { confirmExtraParent = false } = {}) {
+  if (parentId === childId) throw new HttpError(400, "Someone can't be their own parent.");
+  const rq = () => new sql.Request(tx).input('p', sql.Int, parentId).input('c', sql.Int, childId);
+  const people = (await rq().query('SELECT ApplicantID, DeletedAt FROM dbo.Applicants WHERE ApplicantID IN (@p, @c)')).recordset;
+  if (people.length !== 2 || people.some((x) => x.DeletedAt)) throw new HttpError(404, 'Person not found. Archived people can\'t be linked.');
+  const existing = (await rq().query(`SELECT 1 AS x FROM dbo.ApplicantRelationships WHERE Inactive = 0
+    AND ((ParentApplicantID = @p AND ChildApplicantID = @c) OR (ParentApplicantID = @c AND ChildApplicantID = @p))`)).recordset;
+  if (existing.length) throw new HttpError(409, 'These two people are already linked.');
+  const loop = (await rq().query(`WITH d AS (
+      SELECT ChildApplicantID AS id, 1 AS depth FROM dbo.ApplicantRelationships WHERE ParentApplicantID = @c AND Inactive = 0
+      UNION ALL SELECT r.ChildApplicantID, d.depth + 1 FROM dbo.ApplicantRelationships r JOIN d ON r.ParentApplicantID = d.id
+        WHERE r.Inactive = 0 AND d.depth < 40)
+    SELECT TOP 1 1 AS x FROM d WHERE id = @p OPTION (MAXRECURSION 50)`)).recordset;
+  if (loop.length) throw new HttpError(400, "That person is already one of this person's descendants, so they can't also be their parent.");
+  const parents = (await rq().query('SELECT COUNT(*) AS n FROM dbo.ApplicantRelationships WHERE ChildApplicantID = @c AND Inactive = 0')).recordset[0].n;
+  if (parents >= 2 && !confirmExtraParent) throw new HttpError(409, `This person already has ${parents} parents linked.`, { extraParent: parents });
+  const next = (await new sql.Request(tx).query('SELECT ISNULL(MAX(ApplicantRelationshipAutoID), 0) + 1 AS id FROM dbo.ApplicantRelationships WITH (TABLOCKX, HOLDLOCK)')).recordset[0].id;
+  await rq().input('id', sql.Int, next).input('t', sql.NVarChar(20), type)
+    .query(`INSERT dbo.ApplicantRelationships (ApplicantRelationshipAutoID, ApplicantRelationshipID, ParentApplicantID, ChildApplicantID, RelationshipType, CreatedDate, Inactive)
+      VALUES (@id, @id, @p, @c, @t, SYSUTCDATETIME(), 0)`);
+  await audit(tx, user, 'LINK_ADD', next, null, { ParentApplicantID: parentId, ChildApplicantID: childId, RelationshipType: type }, 'ApplicantRelationships');
+  return next;
+}
+
 async function transaction(fn) {
   const tx = new sql.Transaction(await db());
   await tx.begin();
@@ -243,13 +272,15 @@ const routes = [
     if (!person || (person.DeletedAt && user.level < ADMIN)) throw new HttpError(404, 'Person not found.');
     const q = (text) => pool.request().input('id', sql.Int, id).query(text).then((r) => r.recordset);
     const [links, attachments, notes, uploads] = await Promise.all([
-      q(`SELECT 'child' AS kind, a.ApplicantID AS id, a.FirstName AS first, a.LastName AS last, CONVERT(char(10), a.DOB, 23) AS dob
+      q(`SELECT 'child' AS kind, r.ApplicantRelationshipAutoID AS linkId, r.RelationshipType AS type, a.ApplicantID AS id,
+             a.FirstName AS first, a.MiddleNames AS middle, a.LastName AS last, CONVERT(char(10), a.DOB, 23) AS dob, a.Deceased AS deceased
            FROM dbo.ApplicantRelationships r JOIN dbo.Applicants a ON a.ApplicantID = r.ChildApplicantID
            WHERE r.ParentApplicantID = @id AND r.Inactive = 0 AND a.DeletedAt IS NULL
          UNION ALL
-         SELECT 'parent', a.ApplicantID, a.FirstName, a.LastName, CONVERT(char(10), a.DOB, 23)
+         SELECT 'parent', r.ApplicantRelationshipAutoID, r.RelationshipType, a.ApplicantID, a.FirstName, a.MiddleNames, a.LastName, CONVERT(char(10), a.DOB, 23), a.Deceased
            FROM dbo.ApplicantRelationships r JOIN dbo.Applicants a ON a.ApplicantID = r.ParentApplicantID
-           WHERE r.ChildApplicantID = @id AND r.Inactive = 0 AND a.DeletedAt IS NULL`),
+           WHERE r.ChildApplicantID = @id AND r.Inactive = 0 AND a.DeletedAt IS NULL
+         ORDER BY dob`),
       q(`SELECT AttachmentDescription AS description, AttachmentAddress AS path, CONVERT(char(10), Added, 23) AS added
            FROM dbo.Attachments WHERE ApplicantID = @id ORDER BY Added DESC`),
       q('SELECT AllNotes AS text FROM dbo.Notes WHERE ApplicantID = @id ORDER BY NoteID'),
@@ -275,6 +306,14 @@ const routes = [
       await req.query(`INSERT dbo.Applicants (ApplicantID, ${FIELDS.map(([c]) => c).join(', ')}, UpdatedAt, UpdatedBy)
         VALUES (@id, ${FIELDS.map(([c]) => `@${c}`).join(', ')}, SYSUTCDATETIME(), @by)`);
       await audit(tx, user, 'INSERT', id, null, data);
+      // Adding someone as a parent or child of an existing person: the link is made in the same transaction.
+      if (body.link) {
+        const relative = Number(body.link.relative);
+        if (!Number.isInteger(relative) || !['parent', 'child'].includes(body.link.role)) throw new HttpError(400, 'Invalid relationship.');
+        const type = linkType(body.link.type);
+        if (body.link.role === 'child') await addLink(tx, user, relative, id, type);
+        else await addLink(tx, user, id, relative, type, { confirmExtraParent: body.confirmExtraParent === true });
+      }
       return { id };
     });
   }],
@@ -387,6 +426,38 @@ const routes = [
     await files().getBlockBlobClient(f.BlobName).deleteIfExists().catch((e) => console.error('[harbour files] delete', id, e.message));
     return { id };
   }],
+
+  // Link two existing people: { relative, role: 'parent' | 'child', type } — role is what the relative is to this person.
+  ['POST', /^\/api\/people\/(\d+)\/links$/, EDITOR, async ({ user, id, body }) => {
+    const relative = Number(body.relative);
+    if (!Number.isInteger(relative) || !['parent', 'child'].includes(body.role)) throw new HttpError(400, 'Invalid relationship.');
+    const type = linkType(body.type);
+    const opts = { confirmExtraParent: body.confirmExtraParent === true };
+    const linkId = await transaction((tx) => (body.role === 'parent' ? addLink(tx, user, relative, id, type, opts) : addLink(tx, user, id, relative, type, opts)));
+    return { linkId };
+  }],
+
+  ['PUT', /^\/api\/links\/(\d+)$/, EDITOR, async ({ user, id, body }) => transaction(async (tx) => {
+    const type = linkType(body.type);
+    const row = (await new sql.Request(tx).input('id', sql.Int, id)
+      .query('SELECT RelationshipType FROM dbo.ApplicantRelationships WITH (UPDLOCK) WHERE ApplicantRelationshipAutoID = @id AND Inactive = 0')).recordset[0];
+    if (!row) throw new HttpError(404, 'Link not found.');
+    await new sql.Request(tx).input('id', sql.Int, id).input('t', sql.NVarChar(20), type)
+      .query('UPDATE dbo.ApplicantRelationships SET RelationshipType = @t WHERE ApplicantRelationshipAutoID = @id');
+    await audit(tx, user, 'LINK_TYPE', id, { RelationshipType: row.RelationshipType }, { RelationshipType: type }, 'ApplicantRelationships');
+    return { linkId: id, type };
+  })],
+
+  // Removing a link hides it (Inactive) rather than deleting it.
+  ['DELETE', /^\/api\/links\/(\d+)$/, EDITOR, async ({ user, id }) => transaction(async (tx) => {
+    const row = (await new sql.Request(tx).input('id', sql.Int, id)
+      .query('SELECT ParentApplicantID, ChildApplicantID, RelationshipType FROM dbo.ApplicantRelationships WITH (UPDLOCK) WHERE ApplicantRelationshipAutoID = @id AND Inactive = 0')).recordset[0];
+    if (!row) throw new HttpError(404, 'Link not found.');
+    await new sql.Request(tx).input('id', sql.Int, id)
+      .query('UPDATE dbo.ApplicantRelationships SET Inactive = 1, SetInactiveDate = SYSUTCDATETIME() WHERE ApplicantRelationshipAutoID = @id');
+    await audit(tx, user, 'LINK_REMOVE', id, row, null, 'ApplicantRelationships');
+    return { linkId: id };
+  })],
 
   ['DELETE', /^\/api\/people\/(\d+)$/, ADMIN, async ({ user, id }) => transaction(async (tx) => {
     const before = await getPerson(tx, id);

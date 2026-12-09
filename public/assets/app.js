@@ -85,6 +85,7 @@ async function loadPeople() {
   $('#peopleList').innerHTML = '<li class="none loading"><span class="spinner spinner-sm" aria-hidden="true"></span>Loading people…</li>';
   $('#moreButton').hidden = true;
   state.people = await api(`/api/people${state.archived ? '?archived=1' : ''}`);
+  state.activeCache = null;
   state.shown = PAGE;
   $('#listHeading').textContent = state.archived ? 'Archived' : 'People';
   renderList();
@@ -269,6 +270,89 @@ async function uploadFiles(personId, files, description, progress = () => {}) {
 }
 const spinnerLabel = (text) => `<span class="spinner spinner-sm spinner-light" aria-hidden="true"></span>${esc(text)}`;
 
+// ---------- whānau links ----------
+const LINK_TYPES = ['Birth', 'Whāngai', 'Adopted', 'Step'];
+const typeSelect = (current, attrs = '') => `<select ${attrs}>${current ? '' : '<option value="" selected disabled>Type not recorded</option>'}
+  ${LINK_TYPES.map((t) => `<option value="${t}"${t === current ? ' selected' : ''}>${t === 'Birth' ? 'Birth (whakapapa)' : t}</option>`).join('')}</select>`;
+// Active (not archived) people, for searching when linking. Reuses the list when it's already the active one.
+async function activePeople() {
+  if (!state.archived) return state.people;
+  state.activeCache ??= await api('/api/people');
+  return state.activeCache;
+}
+
+function linksSection(p, links) {
+  const edit = can('Editor') && !p.DeletedAt;
+  const group = (kind, title) => {
+    const items = links.filter((l) => l.kind === kind);
+    return `<div class="link-group"><h4>${title} <span class="count">${items.length}</span></h4>
+      ${items.length ? `<ul class="links">${items.map((l) => `<li>
+        <div class="link-main"><a href="#/person/${l.id}">${esc(fullName(l))}</a>
+          <span class="muted small">${esc([l.dob ? nzDate(l.dob) : 'No DOB', l.deceased ? 'Deceased' : null].filter(Boolean).join(' · '))}</span></div>
+        ${edit ? `${typeSelect(l.type, `class="link-type" data-link="${l.linkId}" aria-label="Relationship type for ${esc(fullName(l))}"`)}
+          <button type="button" class="button button-quiet link-remove" data-link="${l.linkId}" data-name="${esc(fullName(l))}">Remove</button>`
+          : `<span class="tag">${esc(l.type || 'Type not recorded')}</span>`}
+      </li>`).join('')}</ul>` : `<p class="muted small">No ${title.toLowerCase()} linked.</p>`}
+      ${edit ? `<button type="button" class="button add-link" data-role="${kind}">+ Add ${kind}</button>` : ''}
+    </div>`;
+  };
+  return `<section id="linksSection"><h3>Whānau links <span class="count">${links.length}</span></h3>
+    <div class="link-groups">${group('parent', 'Parents')}${group('child', 'Children')}</div>
+    <div id="linkPanel" class="link-panel" hidden></div>
+  </section>`;
+}
+
+function wireLinks(p) {
+  document.querySelectorAll('.link-type').forEach((sel) => sel.addEventListener('change', async () => {
+    sel.disabled = true;
+    try { await api(`/api/links/${sel.dataset.link}`, { method: 'PUT', body: JSON.stringify({ type: sel.value }) }); toast('Relationship type updated.'); }
+    catch (e) { toast(e.message, true); }
+    await route();
+  }));
+  document.querySelectorAll('.link-remove').forEach((btn) => btn.addEventListener('click', async () => {
+    if (!(await confirmAction(`Remove the link to ${btn.dataset.name}?`, `${fullName(p)} and ${btn.dataset.name} will no longer be linked. Neither person is deleted, and the change is recorded in the audit log.`, 'Remove link'))) return;
+    try { await api(`/api/links/${btn.dataset.link}`, { method: 'DELETE' }); toast('Link removed.'); await route(); } catch (e) { toast(e.message, true); }
+  }));
+  document.querySelectorAll('.add-link').forEach((btn) => btn.addEventListener('click', () => openLinkPanel(p, btn.dataset.role)));
+}
+
+// Find an existing person to link, or go on to add a new one.
+function openLinkPanel(p, role) {
+  const panel = $('#linkPanel'); const linked = new Set([...document.querySelectorAll('#linksSection .links a')].map((a) => Number(a.getAttribute('href').split('/').pop())));
+  panel.hidden = false;
+  panel.innerHTML = `<div class="link-panel-head"><h4>Add a ${role} for ${esc(fullName(p))}</h4>
+      <button type="button" class="button button-quiet" id="linkPanelClose" aria-label="Close">×</button></div>
+    <p class="muted small">Search Harbour first. If they're not here yet, add them as a new person.</p>
+    <input type="search" id="linkSearch" placeholder="Search by name, ID or date of birth" autocomplete="off" aria-label="Search people">
+    <ul id="linkResults" class="link-results"></ul>
+    <a class="button" href="#/new?${role === 'child' ? 'childOf' : 'parentOf'}=${p.ApplicantID}">+ Add a new person as ${role}</a>`;
+  $('#linkPanelClose').addEventListener('click', () => { panel.hidden = true; panel.innerHTML = ''; });
+  const search = $('#linkSearch'); search.focus();
+  let seq = 0;
+  search.addEventListener('input', async () => {
+    const mine = ++seq; const terms = fold(search.value.trim()).split(/\s+/).filter(Boolean);
+    if (!terms.length) { $('#linkResults').innerHTML = ''; return; }
+    const people = await activePeople(); if (mine !== seq) return;
+    const hits = people.filter((x) => x.id !== p.ApplicantID && !linked.has(x.id) && terms.every((t) => (x._hay2 ??= fold(`${x.first} ${x.middle} ${x.last} ${x.id} ${x.dob ? nzDate(x.dob) : ''}`)).includes(t))).slice(0, 8);
+    $('#linkResults').innerHTML = hits.map((x) => `<li>
+      <div class="link-main"><span>${esc(fullName(x))}</span><span class="muted small">${esc([x.dob ? `Born ${nzDate(x.dob)}` : 'No DOB', x.status, `ID ${x.id}`].filter(Boolean).join(' · '))}</span></div>
+      ${typeSelect('Birth', 'class="new-link-type" aria-label="Relationship type"')}
+      <button type="button" class="button button-primary link-pick" data-id="${x.id}">Link as ${role}</button></li>`).join('')
+      || '<li class="muted small">No one matches. Add them as a new person below.</li>';
+    $('#linkResults').querySelectorAll('.link-pick').forEach((b) => b.addEventListener('click', () => linkExisting(p, role, Number(b.dataset.id), b.previousElementSibling.value, b)));
+  });
+}
+async function linkExisting(p, role, relative, type, btn, confirmExtraParent = false) {
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/people/${p.ApplicantID}/links`, { method: 'POST', body: JSON.stringify({ relative, role, type, confirmExtraParent }) });
+    toast(`${role === 'parent' ? 'Parent' : 'Child'} linked.`); await route();
+  } catch (e) {
+    if (e.data?.extraParent && await confirmAction('Add another parent?', `${e.message} Add this person as another parent (for example a whāngai or step-parent)?`, 'Add parent')) return linkExisting(p, role, relative, type, btn, true);
+    toast(e.message, true); if (btn) btn.disabled = false;
+  }
+}
+
 // Files that failed to upload, carried to the reopened Edit form so they can be retried. { personId, files, message }
 let pendingRetry = null;
 
@@ -298,10 +382,7 @@ function renderProfile({ person: p, links, attachments, notes, files = [] }) {
         </dl>
         ${!address && !p.PhoneNumber && !p.Mobile && !p.Email ? '<p class="muted">No contact details recorded.</p>' : ''}
       </section>
-      <section><h3>Whānau links <span class="count">${links.length}</span></h3>
-        ${links.length ? `<ul class="links">${links.map((l) => `<li><a href="#/person/${l.id}">${esc(fullName(l))}</a>
-          <span class="muted">${esc(l.kind)}${l.dob ? ` · ${esc(nzDate(l.dob))}` : ''}</span></li>`).join('')}</ul>` : '<p class="muted">No linked whānau.</p>'}
-      </section>
+      ${linksSection(p, links)}
       <section><h3>Notes</h3>
         ${allNotes.length ? allNotes.map((n) => `<p class="note">${esc(n)}</p>`).join('') : '<p class="muted">No notes.</p>'}
       </section>
@@ -315,6 +396,7 @@ function renderProfile({ person: p, links, attachments, notes, files = [] }) {
         <p class="muted">Removes ${esc(fullName(p))} from the people list. Admins can restore them later from Archived.</p>
         <button class="button button-danger" id="archiveBtn">Archive person</button></section>` : ''}
     </div>`;
+  wireLinks(p);
   $('#archiveBtn')?.addEventListener('click', async () => {
     if (!(await confirmAction(`Archive ${fullName(p)}?`, 'They will no longer appear in the people list. An admin can restore them from Archived.', 'Archive'))) return;
     try { await api(`/api/people/${p.ApplicantID}`, { method: 'DELETE' }); toast(`${fullName(p)} archived.`); location.hash = '#/'; await loadPeople(); }
@@ -332,7 +414,8 @@ function input(name, label, value, { type = 'text', max, cls = '', req = false }
   return `<label class="${cls}"><span>${esc(label)}${req ? REQ : ''}</span><input name="${name}" type="${type}" value="${esc(value)}"${max ? ` maxlength="${max}"` : ''}${type === 'date' ? ` max="${new Date().toISOString().slice(0, 10)}"` : ''}></label>`;
 }
 
-function renderForm(p, files = []) {
+// ctx (new person only): { role: 'child' | 'parent', relative } — adding this person as relative's child or parent.
+function renderForm(p, files = [], ctx = null) {
   const isNew = !p;
   p ??= {};
   const genders = ['', 'F', 'M']; if (p.Gender && !genders.includes(p.Gender)) genders.push(p.Gender);
@@ -342,14 +425,21 @@ function renderForm(p, files = []) {
     .filter(([c]) => p[c] == null || p[c] === '').map(([, l]) => l)
     .concat(!p.Deceased && !contactCols.some((c) => p[c]) ? ['contact details'] : []);
   const req = (col) => isNew || (p[col] != null && p[col] !== '');
+  const cancelHref = ctx ? `#/person/${ctx.relative.ApplicantID}` : isNew ? '#/' : `#/person/${p.ApplicantID}`;
+  if (ctx?.role === 'child' && ctx.relative.LastName) p.LastName = ctx.relative.LastName; // a starting point; can be changed
+  const relHasAddress = ctx && ['Address0', 'Address1', 'Address2', 'Address3'].some((c) => ctx.relative[c]);
   $('#detail').innerHTML = `
     <div class="detail-head">
-      <a href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}" class="back">← Cancel</a>
-      <h2>${isNew ? 'Add person' : `Edit ${esc(fullName(p))}`}</h2>
+      <a href="${cancelHref}" class="back">← Cancel</a>
+      <h2>${ctx ? `Add a ${ctx.role} for ${esc(fullName(ctx.relative))}` : isNew ? 'Add person' : `Edit ${esc(fullName(p))}`}</h2>
     </div>
     <form id="personForm" class="detail-body form" novalidate>
       ${gaps.length ? `<p class="form-note">This record is missing: ${esc(gaps.join(', '))}. Add them if you can. You can still save other changes without them.</p>` : ''}
       <div id="formError" class="form-error" role="alert" tabindex="-1" hidden></div>
+      ${ctx ? `<fieldset><legend>Relationship</legend>
+        <p class="muted small">${esc(fullName(ctx.relative))} will be linked as this person's ${ctx.role === 'child' ? 'parent' : 'child'}. All the usual details are required.</p>
+        <label class="link-type-field"><span>${ctx.role === 'child' ? 'This person is their' : 'They are this person\'s'} …</span>${typeSelect('Birth', 'id="ctxLinkType"')}</label>
+      </fieldset>` : ''}
       <fieldset><legend>Name</legend>
         <div class="grid3">${input('FirstName', 'First name', p.FirstName, { max: 100, req: req('FirstName') })}${input('MiddleNames', 'Middle names', p.MiddleNames, { max: 120 })}${input('LastName', 'Last name', p.LastName, { max: 100, req: req('LastName') })}</div>
       </fieldset>
@@ -366,6 +456,7 @@ function renderForm(p, files = []) {
         </div>
       </fieldset>
       <fieldset><legend>Contact</legend>
+        ${relHasAddress ? `<button type="button" class="button" id="copyAddress">Use ${esc(fullName(ctx.relative))}'s address</button>` : ''}
         ${isNew || contactCols.some((c) => p[c]) ? '<p class="muted small contact-hint">Enter at least one of address, phone, mobile or email (not needed if deceased).</p>' : ''}
         <div class="grid2">
           ${input('Address0', 'Address line 1', p.Address0, { max: 100 })}${input('Address1', 'Address line 2', p.Address1, { max: 100 })}
@@ -383,7 +474,7 @@ function renderForm(p, files = []) {
         <label class="new-files-desc" hidden><span>Description for the new files (optional)</span><input type="text" id="newFilesDescription" maxlength="200" placeholder="e.g. Birth certificate"></label>
       </fieldset>` : ''}
       <div class="actions">
-        <a class="button" href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}">Cancel</a>
+        <a class="button" href="${cancelHref}">Cancel</a>
         <button class="button button-primary" type="submit">${isNew ? 'Add person' : 'Save changes'}</button>
       </div>
     </form>`;
@@ -417,10 +508,15 @@ function renderForm(p, files = []) {
     }));
   }
   pendingRetry = null;
-  const save = async (confirmDuplicate = false) => {
+  $('#copyAddress')?.addEventListener('click', () => {
+    for (const c of ['Address0', 'Address1', 'Address2', 'Address3']) form.elements[c].value = ctx.relative[c] || '';
+    toast('Address copied. You can still change it.');
+  });
+  const save = async (confirmDuplicate = false, confirmExtraParent = false) => {
     const data = Object.fromEntries(new FormData(form)); data.Deceased = form.Deceased.checked;
     if (!isNew) data.Version = p.Version;
     if (confirmDuplicate) data.confirmDuplicate = true;
+    if (ctx) { data.link = { role: ctx.role, relative: ctx.relative.ApplicantID, type: $('#ctxLinkType').value }; if (confirmExtraParent) data.confirmExtraParent = true; }
     const btn = form.querySelector('[type=submit]'); btn.disabled = true;
     try {
       btn.innerHTML = spinnerLabel(isNew ? 'Adding person…' : 'Saving…');
@@ -443,16 +539,35 @@ function renderForm(p, files = []) {
       else toast(`${what}.`);
       await loadPeople();
       // Failed uploads reopen the Edit form (with fresh data) so they can be retried; otherwise show the profile.
-      const target = pendingRetry ? `#/person/${id}/edit` : `#/person/${id}`;
+      const target = pendingRetry ? `#/person/${id}/edit` : ctx ? `#/person/${ctx.relative.ApplicantID}` : `#/person/${id}`;
       if (location.hash === target) await route(); else location.hash = target;
     } catch (err) {
       btn.disabled = false; btn.textContent = submitLabel();
       const d = err.data || {};
-      if (d.duplicates?.length) {
+      if (d.extraParent) {
+        if (await confirmAction('Add another parent?', `${fullName(ctx.relative)} already has ${d.extraParent} parents linked. Add this person as another parent (for example a whāngai or step-parent)?`, 'Add parent')) return save(confirmDuplicate, true);
+        showErrors(`<p>${esc(err.message)}</p>`);
+      } else if (d.duplicates?.length) {
         showErrors(`<p><strong>${esc(err.message)}</strong> Check this isn't the same person:</p>
-          <ul>${d.duplicates.map((x) => `<li><a href="#/person/${x.id}" target="_blank" rel="noopener">${esc(fullName(x))}</a>, born ${esc(nzDate(x.dob))}${x.archived ? ' (archived)' : ''}</li>`).join('')}</ul>
+          <ul>${d.duplicates.map((x) => `<li><a href="#/person/${x.id}" target="_blank" rel="noopener">${esc(fullName(x))}</a>, born ${esc(nzDate(x.dob))}${x.archived ? ' (archived)' : ''}
+            ${ctx && !x.archived ? ` <button type="button" class="button use-existing" data-id="${x.id}">Link this person instead</button>` : ''}</li>`).join('')}</ul>
           <button type="button" class="button" id="addAnyway">They're a different person. Add anyway</button>`);
         $('#addAnyway').addEventListener('click', () => save(true));
+        form.querySelectorAll('.use-existing').forEach((b) => b.addEventListener('click', async () => {
+          // Link the existing record instead of creating a new one (from the relative's side).
+          const other = ctx.role === 'child' ? 'child' : 'parent';
+          b.disabled = true;
+          try {
+            await api(`/api/people/${ctx.relative.ApplicantID}/links`, { method: 'POST', body: JSON.stringify({ relative: Number(b.dataset.id), role: other, type: $('#ctxLinkType').value }) });
+            toast(`${other === 'parent' ? 'Parent' : 'Child'} linked.`); location.hash = `#/person/${ctx.relative.ApplicantID}`;
+          } catch (e2) {
+            if (e2.data?.extraParent && await confirmAction('Add another parent?', `${e2.message} Add this person as another parent?`, 'Add parent')) {
+              await api(`/api/people/${ctx.relative.ApplicantID}/links`, { method: 'POST', body: JSON.stringify({ relative: Number(b.dataset.id), role: other, type: $('#ctxLinkType').value, confirmExtraParent: true }) })
+                .then(() => { toast('Parent linked.'); location.hash = `#/person/${ctx.relative.ApplicantID}`; }).catch((e3) => toast(e3.message, true));
+            } else toast(e2.message, true);
+            b.disabled = false;
+          }
+        }));
       } else if (d.errors?.length > 1) {
         showErrors(`<p><strong>Please fix the following:</strong></p><ul>${d.errors.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>`, d.fields);
       } else showErrors(`<p>${esc(err.message)}</p>`, d.fields);
@@ -466,7 +581,19 @@ async function route() {
   const hash = location.hash;
   document.body.classList.toggle('showing-detail', /^#\/(person|new)/.test(hash));
   renderList();
-  if (hash === '#/new') { if (can('Editor')) renderForm(null); return; }
+  const newMatch = hash.match(/^#\/new(?:\?(childOf|parentOf)=(\d+))?$/);
+  if (newMatch) {
+    if (!can('Editor')) return;
+    if (!newMatch[1]) { renderForm(null); return; }
+    $('#detail').innerHTML = '<div class="empty"><span class="spinner" aria-hidden="true"></span><p class="muted">Loading…</p></div>';
+    try {
+      const { person } = await api(`/api/people/${newMatch[2]}`);
+      if (location.hash !== hash) return;
+      if (person.DeletedAt) throw new Error("Archived people can't be linked.");
+      renderForm(null, [], { role: newMatch[1] === 'childOf' ? 'child' : 'parent', relative: person });
+    } catch (e) { $('#detail').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><a href="#/">Back to people</a></div>`; }
+    return;
+  }
   const id = currentId();
   if (!id) { $('#detail').innerHTML = '<div class="empty"><p>Select a person to see their details.</p></div>'; return; }
   $('#detail').innerHTML = '<div class="empty"><span class="spinner" aria-hidden="true"></span><p class="muted">Loading…</p></div>';
