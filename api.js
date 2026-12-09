@@ -23,9 +23,9 @@ const FIELDS = [
   ['DOB', sql.Date, 'date'], ['Gender', sql.NVarChar(2), 2],
   ['Address0', sql.NVarChar(100), 100], ['Address1', sql.NVarChar(100), 100], ['Address2', sql.NVarChar(100), 100], ['Address3', sql.NVarChar(100), 100],
   ['PhoneNumber', sql.NVarChar(40), 40], ['Mobile', sql.NVarChar(40), 40], ['Email', sql.NVarChar(200), 200],
-  ['ApplicantStatusID', sql.Int, 'int'], ['Deceased', sql.Bit, 'bool'], ['DeceasedDate', sql.Date, 'date'], ['Notes', sql.NVarChar(sql.MAX), 20000],
+  ['ApplicantStatusID', sql.Int, 'int'], ['Constituancy', sql.NVarChar(2), 2], ['Deceased', sql.Bit, 'bool'], ['DeceasedDate', sql.Date, 'date'], ['Notes', sql.NVarChar(sql.MAX), 20000],
 ];
-const LABELS = { FirstName: 'First name', LastName: 'Last name', MiddleNames: 'Middle names', DOB: 'Date of birth', DeceasedDate: 'Date of death', Email: 'Email', ApplicantStatusID: 'Status' };
+const LABELS = { FirstName: 'First name', LastName: 'Last name', MiddleNames: 'Middle names', DOB: 'Date of birth', DeceasedDate: 'Date of death', Email: 'Email', ApplicantStatusID: 'Status', Constituancy: 'Constituency' };
 
 class HttpError extends Error { constructor(status, message, extra) { super(message); this.status = status; this.extra = extra; } }
 
@@ -76,6 +76,8 @@ async function checkComplete(reqOrTx, data, before) {
   if (missing('DOB')) fail('Enter a date of birth.', 'DOB');
   if (missing('ApplicantStatusID')) fail('Choose a status.', 'ApplicantStatusID');
   if (!data.Deceased && !hasContact(data) && (!before || hasContact(before))) fail('Enter at least one way to contact them: address, phone, mobile or email.', ...CONTACT);
+  // Constituency: General (G), Muriwhenua (M) or Ngāti Kuri Rohe (T). Older codes (A, B) are kept only if left unchanged.
+  if (data.Constituancy != null && (!before || data.Constituancy !== before.Constituancy) && !['G', 'M', 'T'].includes(data.Constituancy)) fail('Choose a valid constituency.', 'Constituancy');
   if (data.ApplicantStatusID != null) {
     const r = await new sql.Request(reqOrTx).input('s', sql.Int, data.ApplicantStatusID).query('SELECT 1 AS ok FROM dbo.ApplicantStatus WHERE ApplicantStatusID = @s AND ApplicantStatusID > 0');
     if (!r.recordset.length) fail('Choose a valid status.', 'ApplicantStatusID');
@@ -198,7 +200,7 @@ const groupSql = (t = '') => `CASE WHEN ${t}Deceased = 1 THEN 'deceased' WHEN ${
 
 const PERSON_COLS = `ApplicantID, FirstName, MiddleNames, LastName, CONVERT(char(10), DOB, 23) AS DOB, Gender, Address0, Address1, Address2, Address3,
   PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy,
-  Constituancy AS Constituency`;
+  Constituancy`;
 
 async function getPerson(reqOrTx, id) {
   const r = await new sql.Request(reqOrTx).input('id', sql.Int, id)
