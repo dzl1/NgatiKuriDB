@@ -115,7 +115,6 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 .file-name { font-weight: 500; overflow-wrap: anywhere; }
 .file-actions { display: flex; gap: 6px; }
 .file-actions .button { height: 32px; padding: 0 10px; font-size: 13px; }
-.upload { display: flex; flex-direction: column; gap: 10px; }
 .drop { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 18px; border: 1.5px dashed var(--line); border-radius: 8px; text-align: center; cursor: pointer; color: var(--muted); }
 .drop strong { color: var(--green); }
 .drop:hover, .drop.over { border-color: var(--green); background: var(--mint); }
@@ -126,17 +125,19 @@ textarea { height: auto; padding: 10px 11px; resize: vertical; line-height: 1.5;
 .pending li span:first-child { flex: 1; overflow-wrap: anywhere; }
 .pending .button { height: 26px; padding: 0 8px; }
 .picker { display: flex; flex-direction: column; gap: 10px; }
+.remove-note { display: none; color: var(--danger); font-weight: 500; }
+.files li.removing { background: var(--danger-bg); border-color: #e2b8ae; }
+.files li.removing .file-name { text-decoration: line-through; color: var(--muted); }
+.files li.removing .remove-note { display: block; }
+#formFiles .files { margin-bottom: 4px; }
 .picker .pending:empty { display: none; }
 .picker-error { margin-top: 0; }
 .form .drop { align-items: center; gap: 2px; font-size: 14px; }
-.upload-row { display: flex; gap: 10px; }
-.upload-row input { flex: 1; }
 .spinner-light { border-color: #ffffff55; border-top-color: #fff; }
 @media (max-width: 760px) {
   .files li { grid-template-columns: 40px 1fr; }
   .thumb { width: 40px; height: 40px; }
   .file-actions { grid-column: 1 / -1; }
-  .upload-row { flex-direction: column; }
 }
 
 /* Form */

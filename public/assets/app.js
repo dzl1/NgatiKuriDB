@@ -197,30 +197,28 @@ const PREVIEW = new Set(['application/pdf', 'image/jpeg', 'image/png']);
 const fileSize = (n) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 const fileKind = (t) => ({ 'application/pdf': 'PDF', 'image/jpeg': 'JPG', 'image/png': 'PNG', 'image/heic': 'HEIC', 'image/tiff': 'TIFF', 'application/msword': 'DOC' }[t] || (t.includes('word') ? 'DOCX' : 'FILE'));
 
+const fileItem = (f, { removable = false } = {}) => `<li data-id="${f.id}">
+  <span class="thumb file-kind" aria-hidden="true">${fileKind(f.type)}</span>
+  <div class="file-main"><span class="file-name">${esc(f.name)}</span>
+    ${f.description ? `<span>${esc(f.description)}</span>` : ''}
+    <span class="muted small">${esc([fileSize(f.size), `added ${nzDate(f.uploaded)}`, f.uploadedBy].filter(Boolean).join(' · '))}</span>
+    ${removable ? '<span class="remove-note small">Will be removed when you save</span>' : ''}</div>
+  <div class="file-actions">
+    ${PREVIEW.has(f.type) ? `<a class="button" href="/api/files/${f.id}" target="_blank" rel="noopener">Open</a>` : ''}
+    <a class="button" href="/api/files/${f.id}?download=1">Download</a>
+    ${removable ? `<button type="button" class="button button-quiet file-remove" aria-pressed="false" aria-label="Remove ${esc(f.name)}">Remove</button>` : ''}
+  </div></li>`;
+
+// Profile view: files are read-only here; admins add and remove them through Edit.
 function filesSection(p, files) {
-  const canUpload = can('Admin') && !p.DeletedAt;
+  const hint = can('Admin') && !p.DeletedAt ? `<p class="muted small">To add or remove files, click <a href="#/person/${p.ApplicantID}/edit">Edit</a>.</p>` : '';
   return `<section id="filesSection"><h3>Files <span class="count">${files.length}</span></h3>
-    ${files.length ? `<ul class="files">${files.map((f) => `<li>
-      <span class="thumb file-kind" aria-hidden="true">${fileKind(f.type)}</span>
-      <div class="file-main"><span class="file-name">${esc(f.name)}</span>
-        ${f.description ? `<span>${esc(f.description)}</span>` : ''}
-        <span class="muted small">${esc([fileSize(f.size), `added ${nzDate(f.uploaded)}`, f.uploadedBy].filter(Boolean).join(' · '))}</span></div>
-      <div class="file-actions">
-        ${PREVIEW.has(f.type) ? `<a class="button" href="/api/files/${f.id}" target="_blank" rel="noopener">Open</a>` : ''}
-        <a class="button" href="/api/files/${f.id}?download=1">Download</a>
-        ${can('Admin') ? `<button type="button" class="button button-quiet file-delete" data-id="${f.id}" data-name="${esc(f.name)}" aria-label="Delete ${esc(f.name)}">Delete</button>` : ''}
-      </div></li>`).join('')}</ul>` : '<p class="muted">No files yet.</p>'}
-    ${canUpload ? `<form id="uploadForm" class="upload">
-      ${pickerHtml()}
-      <div class="upload-row" id="uploadRow" hidden>
-        <input type="text" id="fileDescription" maxlength="200" placeholder="Description (optional), e.g. Birth certificate" aria-label="Description">
-        <button type="submit" class="button button-primary" id="uploadBtn">Upload</button>
-      </div>
-    </form>` : ''}
+    ${files.length ? `<ul class="files">${files.map((f) => fileItem(f)).join('')}</ul>` : '<p class="muted">No files yet.</p>'}
+    ${hint}
   </section>`;
 }
 
-// File chooser shared by the profile and the Add person form: validates type and size before anything is sent.
+// File chooser for the Add person and Edit forms: validates type and size before anything is sent.
 const pickerHtml = () => `<div class="picker">
   <label class="drop"><input type="file" multiple accept=".${FILE_EXT.join(',.')}">
     <strong>Choose files</strong> or drag them here
@@ -271,29 +269,8 @@ async function uploadFiles(personId, files, description, progress = () => {}) {
 }
 const spinnerLabel = (text) => `<span class="spinner spinner-sm spinner-light" aria-hidden="true"></span>${esc(text)}`;
 
-// Files that failed to upload, carried across the profile refresh so they can be retried. { personId, files, message }
+// Files that failed to upload, carried to the reopened Edit form so they can be retried. { personId, files, message }
 let pendingRetry = null;
-
-function wireFiles(p) {
-  document.querySelectorAll('.file-delete').forEach((btn) => btn.addEventListener('click', async () => {
-    if (!(await confirmAction(`Delete ${btn.dataset.name}?`, 'The file will be removed from this profile. It can be recovered by an Azure administrator for 30 days.', 'Delete'))) return;
-    try { await api(`/api/files/${btn.dataset.id}`, { method: 'DELETE' }); toast('File deleted.'); route(); } catch (e) { toast(e.message, true); }
-  }));
-  const form = $('#uploadForm'); if (!form) { pendingRetry = null; return; }
-  const btn = $('#uploadBtn');
-  const picker = filePicker(form, (files) => { $('#uploadRow').hidden = !files.length; btn.textContent = files.length > 1 ? `Upload ${files.length} files` : 'Upload'; });
-  if (pendingRetry?.personId === p.ApplicantID) { picker.files = pendingRetry.files; picker.error(pendingRetry.message); }
-  pendingRetry = null;
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault(); if (!picker.files.length) return;
-    btn.disabled = true; picker.error('');
-    const { done, failed } = await uploadFiles(p.ApplicantID, picker.files, $('#fileDescription').value.trim(),
-      (n, total) => { btn.innerHTML = spinnerLabel(`Uploading ${n} of ${total}…`); });
-    if (done) toast(`${done} file${done === 1 ? '' : 's'} uploaded.`);
-    if (failed.length) pendingRetry = { personId: p.ApplicantID, files: failed.map((f) => f.file), message: failed.map((f) => `${f.file.name}: ${f.message}`).join(' ') };
-    await route();
-  });
-}
 
 function renderProfile({ person: p, links, attachments, notes, files = [] }) {
   const a = age(p.DOB, p.Deceased ? p.DeceasedDate : null);
@@ -338,7 +315,6 @@ function renderProfile({ person: p, links, attachments, notes, files = [] }) {
         <p class="muted">Removes ${esc(fullName(p))} from the people list. Admins can restore them later from Archived.</p>
         <button class="button button-danger" id="archiveBtn">Archive person</button></section>` : ''}
     </div>`;
-  wireFiles(p);
   $('#archiveBtn')?.addEventListener('click', async () => {
     if (!(await confirmAction(`Archive ${fullName(p)}?`, 'They will no longer appear in the people list. An admin can restore them from Archived.', 'Archive'))) return;
     try { await api(`/api/people/${p.ApplicantID}`, { method: 'DELETE' }); toast(`${fullName(p)} archived.`); location.hash = '#/'; await loadPeople(); }
@@ -356,7 +332,7 @@ function input(name, label, value, { type = 'text', max, cls = '', req = false }
   return `<label class="${cls}"><span>${esc(label)}${req ? REQ : ''}</span><input name="${name}" type="${type}" value="${esc(value)}"${max ? ` maxlength="${max}"` : ''}${type === 'date' ? ` max="${new Date().toISOString().slice(0, 10)}"` : ''}></label>`;
 }
 
-function renderForm(p) {
+function renderForm(p, files = []) {
   const isNew = !p;
   p ??= {};
   const genders = ['', 'F', 'M']; if (p.Gender && !genders.includes(p.Gender)) genders.push(p.Gender);
@@ -400,10 +376,11 @@ function renderForm(p) {
       <fieldset><legend>Notes</legend>
         <label><span class="sr-only">Notes</span><textarea name="Notes" rows="5" maxlength="20000">${esc(p.Notes)}</textarea></label>
       </fieldset>
-      ${isNew && can('Admin') ? `<fieldset id="newFiles"><legend>Files <span class="muted small">(optional)</span></legend>
-        <p class="muted small">Birth certificates, application forms, photos and so on. They're uploaded once the person has been added.</p>
+      ${can('Admin') ? `<fieldset id="formFiles"><legend>Files <span class="muted small">(optional)</span></legend>
+        ${files.length ? `<ul class="files">${files.map((f) => fileItem(f, { removable: true })).join('')}</ul>` : ''}
+        <p class="muted small">Birth certificates, application forms, photos and so on. Changes to files happen when you ${isNew ? 'add the person' : 'save'}.</p>
         ${pickerHtml()}
-        <label class="new-files-desc" hidden><span>Description for these files (optional)</span><input type="text" id="newFilesDescription" maxlength="200" placeholder="e.g. Birth certificate"></label>
+        <label class="new-files-desc" hidden><span>Description for the new files (optional)</span><input type="text" id="newFilesDescription" maxlength="200" placeholder="e.g. Birth certificate"></label>
       </fieldset>` : ''}
       <div class="actions">
         <a class="button" href="${isNew ? '#/' : `#/person/${p.ApplicantID}`}">Cancel</a>
@@ -421,11 +398,25 @@ function renderForm(p) {
     if (html) { box.scrollIntoView({ block: 'nearest' }); box.focus({ preventScroll: true }); }
   };
   form.addEventListener('input', (e) => { if (e.target.hasAttribute('aria-invalid')) e.target.removeAttribute('aria-invalid'); });
-  const submitLabel = isNew ? 'Add person' : 'Save changes';
-  const newFiles = $('#newFiles') && filePicker($('#newFiles'), (files) => {
-    $('#newFiles .new-files-desc').hidden = !files.length;
-    form.querySelector('[type=submit]').textContent = files.length ? `Add person and upload ${files.length} file${files.length === 1 ? '' : 's'}` : submitLabel;
-  });
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const toRemove = new Set();
+  let newFiles = null;
+  const submitLabel = () => {
+    const base = isNew ? 'Add person' : 'Save changes';
+    const extras = [newFiles?.files.length && `upload ${plural(newFiles.files.length, 'file')}`, toRemove.size && `remove ${plural(toRemove.size, 'file')}`].filter(Boolean);
+    return extras.length ? `${base} and ${extras.join(' and ')}` : base;
+  };
+  const refreshLabel = () => { form.querySelector('[type=submit]').textContent = submitLabel(); };
+  if ($('#formFiles')) {
+    newFiles = filePicker($('#formFiles'), (chosen) => { $('#formFiles .new-files-desc').hidden = !chosen.length; refreshLabel(); });
+    if (pendingRetry && pendingRetry.personId === p.ApplicantID) { newFiles.files = pendingRetry.files; newFiles.error(pendingRetry.message); }
+    form.querySelectorAll('.file-remove').forEach((b) => b.addEventListener('click', () => {
+      const li = b.closest('li'); const id = Number(li.dataset.id);
+      const on = !toRemove.has(id); if (on) toRemove.add(id); else toRemove.delete(id);
+      li.classList.toggle('removing', on); b.textContent = on ? 'Undo' : 'Remove'; b.setAttribute('aria-pressed', String(on)); refreshLabel();
+    }));
+  }
+  pendingRetry = null;
   const save = async (confirmDuplicate = false) => {
     const data = Object.fromEntries(new FormData(form)); data.Deceased = form.Deceased.checked;
     if (!isNew) data.Version = p.Version;
@@ -434,18 +425,28 @@ function renderForm(p) {
     try {
       btn.innerHTML = spinnerLabel(isNew ? 'Adding person…' : 'Saving…');
       const { id } = await api(isNew ? '/api/people' : `/api/people/${p.ApplicantID}`, { method: isNew ? 'POST' : 'PUT', body: JSON.stringify(data) });
+      // The person is saved now, so file problems don't undo that: they're reported and failed uploads can be retried.
+      const problems = []; let removed = 0; let uploaded = 0;
+      for (const fileId of toRemove) {
+        btn.innerHTML = spinnerLabel('Removing files…');
+        try { await api(`/api/files/${fileId}`, { method: 'DELETE' }); removed++; } catch (e) { problems.push(`A file couldn't be removed: ${e.message}`); }
+      }
       if (newFiles?.files.length) {
-        // The person now exists, so a failed upload doesn't undo them: failed files wait on their profile to be retried.
         const { done, failed } = await uploadFiles(id, newFiles.files, $('#newFilesDescription').value.trim(),
           (n, total) => { btn.innerHTML = spinnerLabel(`Uploading file ${n} of ${total}…`); });
-        if (failed.length) {
-          pendingRetry = { personId: id, files: failed.map((f) => f.file), message: failed.map((f) => `${f.file.name}: ${f.message}`).join(' ') };
-          toast(`Person added${done ? ` with ${done} file${done === 1 ? '' : 's'}` : ''}, but ${failed.length} file${failed.length === 1 ? '' : 's'} couldn't be uploaded. Try again below.`, true);
-        } else toast(`Person added with ${done} file${done === 1 ? '' : 's'}.`);
-      } else toast(isNew ? 'Person added.' : 'Changes saved.');
-      await loadPeople(); location.hash = `#/person/${id}`;
+        uploaded = done;
+        if (failed.length) pendingRetry = { personId: id, files: failed.map((f) => f.file), message: failed.map((f) => `${f.file.name}: ${f.message}`).join(' ') };
+      }
+      const what = [isNew ? 'Person added' : 'Changes saved', uploaded && `${plural(uploaded, 'file')} uploaded`, removed && `${plural(removed, 'file')} removed`].filter(Boolean).join(', ');
+      if (pendingRetry) toast(`${what}, but some files couldn't be uploaded. Try them again below.`, true);
+      else if (problems.length) toast(`${what}. ${problems.join(' ')}`, true);
+      else toast(`${what}.`);
+      await loadPeople();
+      // Failed uploads reopen the Edit form (with fresh data) so they can be retried; otherwise show the profile.
+      const target = pendingRetry ? `#/person/${id}/edit` : `#/person/${id}`;
+      if (location.hash === target) await route(); else location.hash = target;
     } catch (err) {
-      btn.disabled = false; btn.textContent = newFiles?.files.length ? `Add person and upload ${newFiles.files.length} file${newFiles.files.length === 1 ? '' : 's'}` : submitLabel;
+      btn.disabled = false; btn.textContent = submitLabel();
       const d = err.data || {};
       if (d.duplicates?.length) {
         showErrors(`<p><strong>${esc(err.message)}</strong> Check this isn't the same person:</p>
@@ -472,7 +473,7 @@ async function route() {
   try {
     const data = await api(`/api/people/${id}`);
     if (currentId() !== id) return;
-    if (/\/edit$/.test(hash) && can('Editor') && !data.person.DeletedAt) renderForm(data.person); else renderProfile(data);
+    if (/\/edit$/.test(hash) && can('Editor') && !data.person.DeletedAt) renderForm(data.person, data.files); else renderProfile(data);
     $('#detail').scrollTop = 0;
   } catch (e) { $('#detail').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><a href="#/">Back to people</a></div>`; }
 }
