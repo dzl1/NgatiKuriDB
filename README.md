@@ -116,11 +116,13 @@ Files are checked by their actual contents, so a renamed file of another type is
 
 - **Archive person**, at the bottom of a profile, hides someone from the list and the chart. Nothing is deleted.
 - Tick **Archived** in the list to find archived people, then click **Restore** on their profile.
-- **Export** in the top bar downloads active people. First choose **who**: all people, or one membership group (Registered, Unregistered, Application in progress, Non-beneficiary, Other, Deceased; the same groups as the Membership chart). It starts on the group the list is filtered to. Then choose a format:
+- **Export** in the top bar downloads active people. First choose **who**: all people, or one membership group (Registered, Unregistered, Application in progress, Non-beneficiary, Other, Deceased; the same groups as the Membership chart). Optionally set an **age** range (from, to, or both; for example from 18 with "to" blank for 18 and over). It starts on the group and ages the list is filtered to. Then choose a format:
   - **CSV**: every field, including notes, for use in a spreadsheet.
   - **PDF**: a printable A4 landscape list (ID, name, date of birth, gender, status, address, phones, email, date of death) marked confidential on every page. Notes are left out.
 
-  Each export is recorded in the audit log with its format, group and the number of people. The CSV has a Group column.
+  Each export is recorded in the audit log with its format, group, ages and the number of people. Both formats include an Age column, and the CSV also has a Group column.
+
+  **Age** is in completed years as of today (NZ time). For deceased people it is their age at death when the date of death is recorded. When an age filter is set, people with no date of birth are left out. The people list has the same **Age from / to** boxes, which combine with the Membership group filter and search, and the list count says how many were left out for having no date of birth.
 
 ## Managing access
 
@@ -223,8 +225,8 @@ Every route needs a signed-in user with at least the role shown. Requests that c
 | `GET /api/files/:id[?download=1]` | Viewer | Open or download a file (recorded in the audit log) |
 | `POST /api/people/:id/files`, `DELETE /api/files/:id` | Admin | Upload a file (the request body is the file); remove a file |
 | `DELETE /api/people/:id`, `POST /api/people/:id/restore` | Admin | Archive; restore |
-| `GET /api/export.csv?group=` | Admin | CSV export (`group`: `all` or a group key such as `registered`) |
-| `GET /api/export.pdf?group=` | Admin | PDF export (same `group` choices) |
+| `GET /api/export.csv?group=&ageMin=&ageMax=` | Admin | CSV export (`group`: `all` or a group key such as `registered`; ages optional, 0–130) |
+| `GET /api/export.pdf?group=&ageMin=&ageMax=` | Admin | PDF export (same choices) |
 | `GET /api/access`, `GET /api/access/search?q=`, `PUT /api/access/:userId` | Admin | Manage access |
 
 ## Main database tables

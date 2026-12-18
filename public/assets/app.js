@@ -27,8 +27,11 @@ async function downloadExport(link) {
   if (downloadExport.busy) return; downloadExport.busy = true;
   toast(`Preparing the ${kind} export. This can take a few seconds…`);
   try {
-    const group = $('#exportGroup').value;
-    const res = await fetch(`${link.getAttribute('href')}?group=${encodeURIComponent(group)}`, { credentials: 'same-origin' });
+    const min = $('#exportAgeMin').value.trim(); const max = $('#exportAgeMax').value.trim();
+    if ((min && ageBound($('#exportAgeMin')) == null) || (max && ageBound($('#exportAgeMax')) == null)) throw new Error('Ages must be whole numbers from 0 to 130.');
+    if (min && max && Number(min) > Number(max)) throw new Error('The "from" age must not be more than the "to" age.');
+    const qs = new URLSearchParams({ group: $('#exportGroup').value, ageMin: min, ageMax: max });
+    const res = await fetch(`${link.getAttribute('href')}?${qs}`, { credentials: 'same-origin' });
     if (!res.ok) { const data = await res.json().catch(() => ({})); throw new Error(data.error || 'The export failed. Please try again.'); }
     const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || `harbour-people.${kind.toLowerCase()}`;
     const url = URL.createObjectURL(await res.blob());
@@ -65,12 +68,22 @@ function constituencyOptions(current) {
 }
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
+// Age box value: a whole number 0–130, or null when blank or invalid.
+const ageBound = (el) => { const v = el.value.trim(); return /^\d{1,3}$/.test(v) && Number(v) <= 130 ? Number(v) : null; };
+const personAge = (p) => p._age !== undefined ? p._age : (p._age = age(p.dob, p.deceased ? p.dod : null));
+
 // ---------- list ----------
 function filtered() {
   const q = fold($('#search').value.trim());
   const terms = q.split(/\s+/).filter(Boolean);
   let list = state.people;
   if (state.group) list = list.filter((p) => p.grp === state.group);
+  const min = ageBound($('#ageMin')); const max = ageBound($('#ageMax'));
+  state.noDob = 0;
+  if (min != null || max != null) {
+    list = list.filter((p) => { const a = personAge(p); if (a == null) { state.noDob += 1; return false; }
+      return (min == null || a >= min) && (max == null || a <= max); });
+  }
   if (terms.length) list = list.filter((p) => { const hay = p._hay ??= fold(`${p.first} ${p.middle} ${p.last} ${p.email} ${p.mobile} ${p.id}`); return terms.every((t) => hay.includes(t)); });
   const by = $('#sort').value;
   const key = (v) => (v || '').replace(/^[^\p{L}\p{N}]+/u, ''); // ignore leading "(", "-", spaces when sorting
@@ -85,7 +98,8 @@ function filtered() {
 function renderList() {
   const list = filtered();
   const selected = currentId();
-  $('#listCount').textContent = `${list.length.toLocaleString()} ${state.archived ? 'archived ' : ''}${list.length === 1 ? 'person' : 'people'}`;
+  $('#listCount').textContent = `${list.length.toLocaleString()} ${state.archived ? 'archived ' : ''}${list.length === 1 ? 'person' : 'people'}`
+    + (state.noDob ? ` (${state.noDob.toLocaleString()} with no date of birth left out)` : '');
   const g = state.groups.find((x) => x.key === state.group);
   $('#groupFilter').hidden = !g; if (g) $('#groupFilterName').textContent = g.label;
   $('#peopleList').innerHTML = list.slice(0, state.shown).map((p) => `
@@ -663,7 +677,12 @@ async function start() {
   $('#exportMenu').hidden = !can('Admin');
   // Close the Export menu after a choice, or on a click elsewhere or Escape.
   const menu = $('#exportMenu');
-  menu.addEventListener('toggle', () => { if (menu.open) $('#exportGroup').value = state.group || 'all'; });
+  const ageNote = () => { $('#exportAgeNote').hidden = !$('#exportAgeMin').value.trim() && !$('#exportAgeMax').value.trim(); };
+  // Start from the list's filters: group and age.
+  menu.addEventListener('toggle', () => { if (!menu.open) return; $('#exportGroup').value = state.group || 'all';
+    $('#exportAgeMin').value = $('#ageMin').value; $('#exportAgeMax').value = $('#ageMax').value; ageNote(); });
+  ['#exportAgeMin', '#exportAgeMax'].forEach((id) => $(id).addEventListener('input', ageNote));
+  ['#ageMin', '#ageMax'].forEach((id) => $(id).addEventListener('input', () => { state.shown = PAGE; renderList(); }));
   menu.querySelectorAll('a').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); menu.open = false; downloadExport(a); }));
   document.addEventListener('click', (e) => { if (menu.open && !menu.contains(e.target)) menu.open = false; });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menu.open) { menu.open = false; menu.querySelector('summary').focus(); } });

@@ -209,6 +209,22 @@ const GROUPS = [
   { key: 'deceased', label: 'Deceased', detail: 'Everyone recorded as deceased, whatever their status' },
 ];
 
+// Age in completed years: today (NZ date, passed as @today) for the living, the date of death for the deceased if known.
+const ageSql = (t = '') => {
+  const ref = `COALESCE(CASE WHEN ${t}Deceased = 1 THEN ${t}DeceasedDate END, @today)`;
+  return `(DATEDIFF(year, ${t}DOB, ${ref}) - CASE WHEN DATEADD(year, DATEDIFF(year, ${t}DOB, ${ref}), ${t}DOB) > ${ref} THEN 1 ELSE 0 END)`;
+};
+const nzToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Pacific/Auckland' }).format(new Date()); // YYYY-MM-DD
+// Optional whole-number age bound from the query string; null if blank.
+function ageParam(url, name) {
+  const v = (url.searchParams.get(name) || '').trim();
+  if (!v) return null;
+  if (!/^\d{1,3}$/.test(v) || Number(v) > 130) throw new HttpError(400, 'Ages must be whole numbers from 0 to 130.');
+  return Number(v);
+}
+const ageLabel = (min, max) => (min != null && max != null ? (min === max ? `aged ${min}` : `aged ${min} to ${max}`)
+  : min != null ? `aged ${min} and over` : max != null ? `aged ${max} and under` : '');
+
 const PERSON_COLS = `ApplicantID, FirstName, MiddleNames, LastName, CONVERT(char(10), DOB, 23) AS DOB, Gender, Address0, Address1, Address2, Address3,
   PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy,
   Constituancy`;
@@ -271,7 +287,7 @@ const routes = [
     const archived = url.searchParams.get('archived') === '1';
     if (archived && user.level < ADMIN) throw new HttpError(403, 'Only admins can see archived people.');
     const r = await (await db()).request().query(`SELECT a.ApplicantID AS id, a.FirstName AS first, a.MiddleNames AS middle, a.LastName AS last,
-      CONVERT(char(10), a.DOB, 23) AS dob, s.ApplicantStatus AS status, a.Deceased AS deceased, a.Email AS email, a.Mobile AS mobile, ${groupSql('a.')} AS grp
+      CONVERT(char(10), a.DOB, 23) AS dob, s.ApplicantStatus AS status, a.Deceased AS deceased, CONVERT(char(10), a.DeceasedDate, 23) AS dod, a.Email AS email, a.Mobile AS mobile, ${groupSql('a.')} AS grp
       FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
       WHERE a.DeletedAt IS ${archived ? 'NOT ' : ''}NULL`);
     return r.recordset;
@@ -506,25 +522,33 @@ const routes = [
     };
   }],
 
-  // Active people, all or one membership group (?group=registered etc.), as a CSV for spreadsheets
+  // Active people, all or one membership group (?group=registered etc.), optionally by age (?ageMin=18&ageMax=), as a CSV for spreadsheets
   // (all fields) or a printable PDF list (no notes).
   ['GET', /^\/api\/export\.(csv|pdf)$/, ADMIN, async ({ user, url, id: format }) => {
     const key = url.searchParams.get('group') || 'all';
     const group = key === 'all' ? null : GROUPS.find((g) => g.key === key);
     if (key !== 'all' && !group) throw new HttpError(400, 'Unknown group to export.');
-    const req = (await db()).request(); if (group) req.input('grp', group.key);
+    const ageMin = ageParam(url, 'ageMin'); const ageMax = ageParam(url, 'ageMax');
+    if (ageMin != null && ageMax != null && ageMin > ageMax) throw new HttpError(400, 'The "from" age must not be more than the "to" age.');
+    const byAge = ageMin != null || ageMax != null;
+    const req = (await db()).request().input('today', sql.Date, nzToday()); if (group) req.input('grp', group.key);
+    if (ageMin != null) req.input('ageMin', sql.Int, ageMin); if (ageMax != null) req.input('ageMax', sql.Int, ageMax);
+    const where = [group && `${groupSql('a.')} = @grp`, byAge && 'a.DOB IS NOT NULL',
+      ageMin != null && `${ageSql('a.')} >= @ageMin`, ageMax != null && `${ageSql('a.')} <= @ageMax`].filter(Boolean).map((c) => ` AND ${c}`).join('');
     const label = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));
-    const r = await req.query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB, a.Gender,
+    const r = await req.query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB,
+      CASE WHEN a.DOB IS NOT NULL THEN ${ageSql('a.')} END AS Age, a.Gender,
       a.Address0, a.Address1, a.Address2, a.Address3, a.PhoneNumber, a.Mobile, a.Email, s.ApplicantStatus AS Status, a.Deceased,
       CONVERT(char(10), a.DeceasedDate, 23) AS DeceasedDate, a.Notes, ${groupSql('a.')} AS GroupKey
       FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
-      WHERE a.DeletedAt IS NULL${group ? ` AND ${groupSql('a.')} = @grp` : ''} ORDER BY a.LastName, a.FirstName`);
+      WHERE a.DeletedAt IS NULL${where} ORDER BY a.LastName, a.FirstName`);
     const rows = r.recordset.map(({ GroupKey, ...row }) => ({ ...row, Group: label[GroupKey] }));
     const date = new Date().toISOString().slice(0, 10);
-    const filename = `harbour-${group ? group.key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`) : 'all'}-people-${date}.${format}`;
+    const ages = ageLabel(ageMin, ageMax);
+    const filename = `harbour-${group ? group.key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`) : 'all'}-people${ages ? `-${ages.replace(/ /g, '-')}` : ''}-${date}.${format}`;
     let out;
     if (format === 'pdf') {
-      out = { file: await peoplePdf(rows, { exportedBy: user.name || user.email, date, group: group?.label }),
+      out = { file: await peoplePdf(rows, { exportedBy: user.name || user.email, date, group: group?.label, ages }),
         headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${filename}"`, 'Cache-Control': 'no-store' } };
     } else {
       const cols = [...Object.keys(r.recordset.columns).filter((c) => c !== 'GroupKey'), 'Group'];
@@ -534,7 +558,7 @@ const routes = [
       out = { csv: '\ufeff' + [cols.join(','), ...rows.map((row) => cols.map((c) => cell(row[c])).join(','))].join('\r\n'), filename };
     }
     // Logged only once the file is built, so a failed export leaves no audit entry.
-    await transaction((tx) => new sql.Request(tx).input('by', user.email).input('n', String(rows.length)).input('after', JSON.stringify({ format, group: key }))
+    await transaction((tx) => new sql.Request(tx).input('by', user.email).input('n', String(rows.length)).input('after', JSON.stringify({ format, group: key, ageMin, ageMax }))
       .query("INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID, After) VALUES (@by, 'EXPORT', 'Applicants', @n, @after)"));
     return out;
   }],

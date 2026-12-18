@@ -24,6 +24,14 @@
           <label class="menu-field">Who to export
             <select id="exportGroup"><option value="all">All people</option></select>
           </label>
+          <div class="menu-field">Age (blank for any)
+            <div class="age-filter">
+              <input id="exportAgeMin" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="from" aria-label="Export age from">
+              <span>to</span>
+              <input id="exportAgeMax" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="any" aria-label="Export age to">
+            </div>
+            <span id="exportAgeNote" class="small" hidden>People with no date of birth are left out.</span>
+          </div>
           <a href="/api/export.csv" download><strong>CSV</strong><span>Every field, for a spreadsheet</span></a>
           <a href="/api/export.pdf" download><strong>PDF</strong><span>Printable list, without notes</span></a>
         </div>
@@ -64,6 +72,12 @@
             <option value="dob">Date of birth (oldest first)</option>
           </select>
           <label id="archivedToggle" class="check" hidden><input type="checkbox" id="showArchived"> Archived</label>
+        </div>
+        <div class="age-filter">
+          <span>Age</span>
+          <input id="ageMin" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="from" aria-label="Age from">
+          <span>to</span>
+          <input id="ageMax" type="number" inputmode="numeric" min="0" max="130" step="1" placeholder="any" aria-label="Age to">
         </div>
         <p id="groupFilter" class="filter-chip" hidden><span>Showing: <strong id="groupFilterName"></strong></span>
           <button id="groupFilterClear" type="button" aria-label="Clear filter" title="Clear filter">×</button></p>

@@ -13,17 +13,19 @@ const COLUMNS = [
   ['ID', 30, (r) => r.ApplicantID],
   ['Name', 130, (r) => [r.LastName, [r.FirstName, r.MiddleNames].filter(Boolean).join(' ')].filter(Boolean).join(', ')],
   ['Born', 50, (r) => nzDate(r.DOB)],
+  ['Age', 26, (r) => r.Age],
   ['Gender', 36, (r) => r.Gender],
   ['Status', 104, (r) => r.Status],
-  ['Address', 160, (r) => [r.Address0, r.Address1, r.Address2, r.Address3].filter(Boolean).join(', ')],
+  ['Address', 140, (r) => [r.Address0, r.Address1, r.Address2, r.Address3].filter(Boolean).join(', ')],
   ['Phone', 72, (r) => [r.PhoneNumber, r.Mobile].filter(Boolean).join('\n')],
-  ['Email', 140, (r) => r.Email],
+  ['Email', 134, (r) => r.Email],
   ['Deceased', 48, (r) => (r.Deceased ? nzDate(r.DeceasedDate) || 'Yes' : '')],
 ];
 
-function peoplePdf(rows, { exportedBy, date, group }) {
+function peoplePdf(rows, { exportedBy, date, group, ages }) {
+  const who = `${group ? `${group} people` : 'All people'}${ages ? ` ${ages}` : ''}`;
   const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: MARGIN, bufferPages: true,
-    info: { Title: `Harbour ${group || 'all'} people ${date}`, Author: 'Harbour', Subject: 'Ngāti Kuri beneficiary records: confidential' } });
+    info: { Title: `Harbour: ${who}, ${date}`, Author: 'Harbour', Subject: 'Ngāti Kuri beneficiary records: confidential' } });
   doc.registerFont('body', FONT); doc.registerFont('bold', BOLD);
   const chunks = []; doc.on('data', (c) => chunks.push(c));
   const done = new Promise((resolve, reject) => { doc.on('end', () => resolve(Buffer.concat(chunks))); doc.on('error', reject); });
@@ -45,9 +47,9 @@ function peoplePdf(rows, { exportedBy, date, group }) {
   const header = (y) => { const row = cells(COLUMNS.map(([h]) => h), 'bold'); y = draw(row, y, '#e4e8df');
     doc.moveTo(MARGIN, y).lineTo(MARGIN + 770, y).lineWidth(0.5).strokeColor('#9aa597').stroke(); return y; };
 
-  doc.font('bold').fontSize(16).fillColor('#1d2420').text(`Harbour: ${group ? `${group} people` : 'all people'}`, MARGIN, MARGIN);
+  doc.font('bold').fontSize(16).fillColor('#1d2420').text(`Harbour: ${who}`, MARGIN, MARGIN);
   doc.font('body').fontSize(9).fillColor('#5b6559')
-    .text(`${rows.length.toLocaleString('en-NZ')} people${group ? ` in ${group}` : ''} (archived records excluded), exported ${nzDate(date)} by ${exportedBy}. Confidential: Ngāti Kuri staff use only.`);
+    .text(`${rows.length.toLocaleString('en-NZ')} ${rows.length === 1 ? 'person' : 'people'} (archived records excluded${ages ? '; age is at death for deceased people' : ''}), exported ${nzDate(date)} by ${exportedBy}. Confidential: Ngāti Kuri staff use only.`);
   let y = header(doc.y + 8);
   rows.forEach((r, i) => {
     const row = cells(COLUMNS.map(([, , get]) => get(r)), 'body');
