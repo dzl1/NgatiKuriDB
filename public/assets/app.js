@@ -21,6 +21,23 @@ function toast(message, isError = false) {
   clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, 4000);
 }
 
+// Fetch an export and save it, so an error shows as a message instead of being saved as the file.
+async function downloadExport(link) {
+  const kind = link.querySelector('strong').textContent;
+  if (downloadExport.busy) return; downloadExport.busy = true;
+  toast(`Preparing the ${kind} export. This can take a few seconds…`);
+  try {
+    const group = $('#exportGroup').value;
+    const res = await fetch(`${link.getAttribute('href')}?group=${encodeURIComponent(group)}`, { credentials: 'same-origin' });
+    if (!res.ok) { const data = await res.json().catch(() => ({})); throw new Error(data.error || 'The export failed. Please try again.'); }
+    const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || `harbour-people.${kind.toLowerCase()}`;
+    const url = URL.createObjectURL(await res.blob());
+    const a = Object.assign(document.createElement('a'), { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast(`${kind} export downloaded.`);
+  } catch (e) { toast(e.message, true); } finally { downloadExport.busy = false; }
+}
+
 function confirmAction(title, text, okLabel) {
   const dlg = $('#confirmDialog');
   $('#confirmTitle').textContent = title; $('#confirmText').textContent = text; $('#confirmOk').textContent = okLabel;
@@ -118,6 +135,9 @@ function markSelected() {
 function renderStats({ total, groups }) {
   const svg = $('#donut'); const tip = $('#donutTip');
   state.groups = groups;
+  // Export menu: one choice per group, with its size.
+  $('#exportGroup').innerHTML = `<option value="all">All people (${total.toLocaleString('en-NZ')})</option>`
+    + groups.map((g) => `<option value="${g.key}">${esc(g.label)} (${g.count.toLocaleString('en-NZ')})</option>`).join('');
   $('#statsTotal').textContent = total.toLocaleString();
   $('#statsNote').textContent = 'Each person is counted once: deceased people are in Deceased, whatever their status. Archived records are not counted. Click a group to filter the list.';
 
@@ -281,8 +301,8 @@ async function activePeople() {
   return state.activeCache;
 }
 
-function linksSection(p, links) {
-  const edit = can('Editor') && !p.DeletedAt;
+// Read-only on the profile; links are added, changed and removed on the Edit form (edit = true).
+function linksSection(p, links, edit = false) {
   const group = (kind, title) => {
     const items = links.filter((l) => l.kind === kind);
     return `<div class="link-group"><h4>${title} <span class="count">${items.length}</span></h4>
@@ -296,10 +316,25 @@ function linksSection(p, links) {
       ${edit ? `<button type="button" class="button add-link" data-role="${kind}">+ Add ${kind}</button>` : ''}
     </div>`;
   };
-  return `<section id="linksSection"><h3>Whānau links <span class="count">${links.length}</span></h3>
-    <div class="link-groups">${group('parent', 'Parents')}${group('child', 'Children')}</div>
-    <div id="linkPanel" class="link-panel" hidden></div>
-  </section>`;
+  const groups = `<div class="link-groups">${group('parent', 'Parents')}${group('child', 'Children')}</div>`;
+  if (!edit) {
+    return `<section id="linksSection"><h3>Whānau links <span class="count">${links.length}</span></h3>${groups}
+      ${can('Editor') && !p.DeletedAt ? '<p class="muted small">To add, change or remove parents and children, click Edit.</p>' : ''}</section>`;
+  }
+  return `<fieldset id="linksSection"><legend>Whānau links <span class="count">${links.length}</span></legend>
+    <p class="muted small">Changes to links are saved straight away. You don't need to click Save.</p>
+    ${groups}<div id="linkPanel" class="link-panel" hidden></div>
+  </fieldset>`;
+}
+
+// Redraw only the links on the Edit form, so unsaved changes to the other fields are kept.
+async function refreshLinks(p) {
+  try {
+    const { links } = await api(`/api/people/${p.ApplicantID}`);
+    const el = $('#linksSection'); if (!el) return;
+    el.outerHTML = linksSection(p, links, true);
+    wireLinks(p);
+  } catch (e) { toast(e.message, true); }
 }
 
 function wireLinks(p) {
@@ -307,11 +342,11 @@ function wireLinks(p) {
     sel.disabled = true;
     try { await api(`/api/links/${sel.dataset.link}`, { method: 'PUT', body: JSON.stringify({ type: sel.value }) }); toast('Relationship type updated.'); }
     catch (e) { toast(e.message, true); }
-    await route();
+    await refreshLinks(p);
   }));
   document.querySelectorAll('.link-remove').forEach((btn) => btn.addEventListener('click', async () => {
     if (!(await confirmAction(`Remove the link to ${btn.dataset.name}?`, `${fullName(p)} and ${btn.dataset.name} will no longer be linked. Neither person is deleted, and the change is recorded in the audit log.`, 'Remove link'))) return;
-    try { await api(`/api/links/${btn.dataset.link}`, { method: 'DELETE' }); toast('Link removed.'); await route(); } catch (e) { toast(e.message, true); }
+    try { await api(`/api/links/${btn.dataset.link}`, { method: 'DELETE' }); toast('Link removed.'); await refreshLinks(p); } catch (e) { toast(e.message, true); }
   }));
   document.querySelectorAll('.add-link').forEach((btn) => btn.addEventListener('click', () => openLinkPanel(p, btn.dataset.role)));
 }
@@ -325,9 +360,16 @@ function openLinkPanel(p, role) {
     <p class="muted small">Search Harbour first. If they're not here yet, add them as a new person.</p>
     <input type="search" id="linkSearch" placeholder="Search by name, ID or date of birth" autocomplete="off" aria-label="Search people">
     <ul id="linkResults" class="link-results"></ul>
-    <a class="button" href="#/new?${role === 'child' ? 'childOf' : 'parentOf'}=${p.ApplicantID}">+ Add a new person as ${role}</a>`;
+    <a class="button" id="linkNewPerson" href="#/new?${role === 'child' ? 'childOf' : 'parentOf'}=${p.ApplicantID}">+ Add a new person as ${role}</a>`;
   $('#linkPanelClose').addEventListener('click', () => { panel.hidden = true; panel.innerHTML = ''; });
+  // Adding a new person leaves the Edit form, so check first if it has unsaved changes.
+  $('#linkNewPerson').addEventListener('click', async (e) => {
+    if ($('#personForm')?.dataset.dirty !== '1') return;
+    e.preventDefault(); const href = e.currentTarget.getAttribute('href');
+    if (await confirmAction('Leave without saving?', `You have unsaved changes to ${fullName(p)}. Leave the form and lose them, or cancel and click Save first.`, 'Leave without saving')) location.hash = href;
+  });
   const search = $('#linkSearch'); search.focus();
+  search.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); }); // don't submit the Edit form
   let seq = 0;
   search.addEventListener('input', async () => {
     const mine = ++seq; const terms = fold(search.value.trim()).split(/\s+/).filter(Boolean);
@@ -346,7 +388,7 @@ async function linkExisting(p, role, relative, type, btn, confirmExtraParent = f
   if (btn) btn.disabled = true;
   try {
     await api(`/api/people/${p.ApplicantID}/links`, { method: 'POST', body: JSON.stringify({ relative, role, type, confirmExtraParent }) });
-    toast(`${role === 'parent' ? 'Parent' : 'Child'} linked.`); await route();
+    toast(`${role === 'parent' ? 'Parent' : 'Child'} linked.`); await refreshLinks(p);
   } catch (e) {
     if (e.data?.extraParent && await confirmAction('Add another parent?', `${e.message} Add this person as another parent (for example a whāngai or step-parent)?`, 'Add parent')) return linkExisting(p, role, relative, type, btn, true);
     toast(e.message, true); if (btn) btn.disabled = false;
@@ -415,7 +457,7 @@ function input(name, label, value, { type = 'text', max, cls = '', req = false }
 }
 
 // ctx (new person only): { role: 'child' | 'parent', relative } — adding this person as relative's child or parent.
-function renderForm(p, files = [], ctx = null) {
+function renderForm(p, files = [], ctx = null, links = null) {
   const isNew = !p;
   p ??= {};
   const genders = ['', 'F', 'M']; if (p.Gender && !genders.includes(p.Gender)) genders.push(p.Gender);
@@ -467,6 +509,7 @@ function renderForm(p, files = [], ctx = null) {
       <fieldset><legend>Notes</legend>
         <label><span class="sr-only">Notes</span><textarea name="Notes" rows="5" maxlength="20000">${esc(p.Notes)}</textarea></label>
       </fieldset>
+      ${links ? linksSection(p, links, true) : ''}
       ${can('Admin') ? `<fieldset id="formFiles"><legend>Files <span class="muted small">(optional)</span></legend>
         ${files.length ? `<ul class="files">${files.map((f) => fileItem(f, { removable: true })).join('')}</ul>` : ''}
         <p class="muted small">Birth certificates, application forms, photos and so on. Changes to files happen when you ${isNew ? 'add the person' : 'save'}.</p>
@@ -573,6 +616,9 @@ function renderForm(p, files = [], ctx = null) {
       } else showErrors(`<p>${esc(err.message)}</p>`, d.fields);
     }
   };
+  // Unsaved-changes flag (link controls don't count: they save straight away).
+  const markDirty = (e) => { if (!e.target.closest('#linksSection')) form.dataset.dirty = '1'; };
+  form.addEventListener('input', markDirty); form.addEventListener('change', markDirty);
   form.addEventListener('submit', (e) => { e.preventDefault(); save(); });
 }
 
@@ -600,7 +646,7 @@ async function route() {
   try {
     const data = await api(`/api/people/${id}`);
     if (currentId() !== id) return;
-    if (/\/edit$/.test(hash) && can('Editor') && !data.person.DeletedAt) renderForm(data.person, data.files); else renderProfile(data);
+    if (/\/edit$/.test(hash) && can('Editor') && !data.person.DeletedAt) renderForm(data.person, data.files, null, data.links); else renderProfile(data);
     $('#detail').scrollTop = 0;
   } catch (e) { $('#detail').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><a href="#/">Back to people</a></div>`; }
 }
@@ -614,7 +660,13 @@ async function start() {
   $('#loaderText').textContent = `Kia ora ${state.me.name?.split(' ')[0] || ''}, loading records…`.replace(' ,', ',');
   $('#userName').textContent = state.me.name; $('#userRole').textContent = state.me.role;
   $('#addButton').hidden = !can('Editor');
-  $('#exportLink').hidden = !can('Admin');
+  $('#exportMenu').hidden = !can('Admin');
+  // Close the Export menu after a choice, or on a click elsewhere or Escape.
+  const menu = $('#exportMenu');
+  menu.addEventListener('toggle', () => { if (menu.open) $('#exportGroup').value = state.group || 'all'; });
+  menu.querySelectorAll('a').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); menu.open = false; downloadExport(a); }));
+  document.addEventListener('click', (e) => { if (menu.open && !menu.contains(e.target)) menu.open = false; });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menu.open) { menu.open = false; menu.querySelector('summary').focus(); } });
   $('#accessLink').hidden = !can('Admin');
   $('#archivedToggle').hidden = !can('Admin');
   $('#addButton').addEventListener('click', () => { location.hash = '#/new'; });

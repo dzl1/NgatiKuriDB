@@ -27,6 +27,16 @@ a { color: var(--green); }
 .button-danger:hover { background: var(--danger-bg); }
 .button-quiet { border-color: transparent; background: transparent; color: var(--muted); }
 .button-quiet:hover { background: #eeefe9; color: var(--ink); }
+.menu { position: relative; }
+.menu > summary { list-style: none; cursor: pointer; }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu > summary::after { content: "▾"; font-size: 11px; }
+.menu-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 240px; padding: 6px; background: var(--white); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px #0002; }
+.menu-list a { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 6px; color: var(--ink); text-decoration: none; }
+.menu-list a:hover, .menu-list a:focus-visible { background: #f3f4ef; }
+.menu-field { display: flex; flex-direction: column; gap: 4px; padding: 6px 10px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.menu-field select { height: 32px; font-size: 14px; }
+.menu-list a span { font-size: 12px; color: var(--muted); }
 .button-lg { height: 46px; padding: 0 22px; font-size: 15px; }
 .button:disabled { opacity: .6; cursor: default; }
 .button svg { width: 18px; height: 18px; }
@@ -274,7 +284,7 @@ dialog p { color: var(--muted); }
 @media (max-width: 760px) {
   .topbar { padding: 0 16px; }
   .who #userName { display: none; }
-  #exportLink { display: none !important; }
+  #exportMenu { display: none !important; }
   .workspace { grid-template-columns: 1fr; }
   .list-pane { border-right: 0; }
   .showing-detail .list-pane { display: none; }

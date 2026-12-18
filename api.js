@@ -1,8 +1,9 @@
-// Harbour API. Roles: 1 Viewer (read), 2 Editor (+ add/edit), 3 Admin (+ archive/restore/export, upload/delete files).
+// Harbour API. Roles: 1 Viewer (read), 2 Editor (+ add/edit), 3 Admin (+ archive/restore/export CSV or PDF, upload/delete files).
 // Every change is written to dbo.AuditLog in the same transaction as the change itself.
 const crypto = require('node:crypto');
 const path = require('node:path');
 const sql = require('mssql');
+const { peoplePdf } = require('./export-pdf');
 
 const VIEWER = 1; const EDITOR = 2; const ADMIN = 3;
 let poolPromise;
@@ -197,6 +198,16 @@ const header = (req, name, max) => {
 const groupSql = (t = '') => `CASE WHEN ${t}Deceased = 1 THEN 'deceased' WHEN ${t}ApplicantStatusID = 30 THEN 'registered'
   WHEN ${t}ApplicantStatusID = 1 THEN 'unregistered' WHEN ${t}ApplicantStatusID IN (10, 20) THEN 'applying'
   WHEN ${t}ApplicantStatusID = 2 THEN 'nonBeneficiary' ELSE 'other' END`;
+
+// Membership groups, in display order. Keys match groupSql(); used by the stats panel and the export.
+const GROUPS = [
+  { key: 'registered', label: 'Registered', detail: 'Living registered whānau members' },
+  { key: 'unregistered', label: 'Unregistered', detail: 'Living unregistered whānau members' },
+  { key: 'applying', label: 'Application in progress', detail: 'Living people whose application was received or needs more information' },
+  { key: 'nonBeneficiary', label: 'Non-beneficiary', detail: 'Living non-beneficiary whānau members' },
+  { key: 'other', label: 'Other', detail: 'Living people whose application was rejected or cancelled, or with no status set' },
+  { key: 'deceased', label: 'Deceased', detail: 'Everyone recorded as deceased, whatever their status' },
+];
 
 const PERSON_COLS = `ApplicantID, FirstName, MiddleNames, LastName, CONVERT(char(10), DOB, 23) AS DOB, Gender, Address0, Address1, Address2, Address3,
   PhoneNumber, Mobile, Email, ApplicantStatusID, Deceased, CONVERT(char(10), DeceasedDate, 23) AS DeceasedDate, Notes, DeletedAt, DeletedBy,
@@ -490,31 +501,42 @@ const routes = [
     const deceasedBy = d.recordset.map((x) => `${x.status}: ${x.n.toLocaleString('en-NZ')}`).join(' · ');
     return {
       total: r.recordset.reduce((s, x) => s + x.n, 0),
-      groups: [
-        { key: 'registered', label: 'Registered', detail: 'Living registered whānau members' },
-        { key: 'unregistered', label: 'Unregistered', detail: 'Living unregistered whānau members' },
-        { key: 'applying', label: 'Application in progress', detail: 'Living people whose application was received or needs more information' },
-        { key: 'nonBeneficiary', label: 'Non-beneficiary', detail: 'Living non-beneficiary whānau members' },
-        { key: 'other', label: 'Other', detail: 'Living people whose application was rejected or cancelled, or with no status set' },
-        { key: 'deceased', label: 'Deceased', detail: `Everyone recorded as deceased, whatever their status${deceasedBy ? `. ${deceasedBy}` : ''}` },
-      ].map((g) => ({ ...g, count: counts[g.key] || 0 })),
+      groups: GROUPS.map((g) => ({ ...g, count: counts[g.key] || 0,
+        ...(g.key === 'deceased' && deceasedBy ? { detail: `${g.detail}. ${deceasedBy}` } : {}) })),
     };
   }],
 
-  ['GET', /^\/api\/export\.csv$/, ADMIN, async ({ user }) => {
-    const r = await (await db()).request().query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB, a.Gender,
+  // Active people, all or one membership group (?group=registered etc.), as a CSV for spreadsheets
+  // (all fields) or a printable PDF list (no notes).
+  ['GET', /^\/api\/export\.(csv|pdf)$/, ADMIN, async ({ user, url, id: format }) => {
+    const key = url.searchParams.get('group') || 'all';
+    const group = key === 'all' ? null : GROUPS.find((g) => g.key === key);
+    if (key !== 'all' && !group) throw new HttpError(400, 'Unknown group to export.');
+    const req = (await db()).request(); if (group) req.input('grp', group.key);
+    const label = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));
+    const r = await req.query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB, a.Gender,
       a.Address0, a.Address1, a.Address2, a.Address3, a.PhoneNumber, a.Mobile, a.Email, s.ApplicantStatus AS Status, a.Deceased,
-      CONVERT(char(10), a.DeceasedDate, 23) AS DeceasedDate, a.Notes
+      CONVERT(char(10), a.DeceasedDate, 23) AS DeceasedDate, a.Notes, ${groupSql('a.')} AS GroupKey
       FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
-      WHERE a.DeletedAt IS NULL ORDER BY a.LastName, a.FirstName`);
-    await transaction((tx) => new sql.Request(tx).input('by', user.email).input('n', String(r.recordset.length))
-      .query("INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID) VALUES (@by, 'EXPORT', 'Applicants', @n)"));
-    const cols = Object.keys(r.columns);
-    // Prefix cells that a spreadsheet would treat as a formula.
-    const cell = (v) => { let s = v == null ? '' : v === true ? 'Yes' : v === false ? 'No' : String(v);
-      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-    const csv = '﻿' + [cols.join(','), ...r.recordset.map((row) => cols.map((c) => cell(row[c])).join(','))].join('\r\n');
-    return { csv, filename: `harbour-people-${new Date().toISOString().slice(0, 10)}.csv` };
+      WHERE a.DeletedAt IS NULL${group ? ` AND ${groupSql('a.')} = @grp` : ''} ORDER BY a.LastName, a.FirstName`);
+    const rows = r.recordset.map(({ GroupKey, ...row }) => ({ ...row, Group: label[GroupKey] }));
+    const date = new Date().toISOString().slice(0, 10);
+    const filename = `harbour-${group ? group.key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`) : 'all'}-people-${date}.${format}`;
+    let out;
+    if (format === 'pdf') {
+      out = { file: await peoplePdf(rows, { exportedBy: user.name || user.email, date, group: group?.label }),
+        headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': `attachment; filename="${filename}"`, 'Cache-Control': 'no-store' } };
+    } else {
+      const cols = [...Object.keys(r.recordset.columns).filter((c) => c !== 'GroupKey'), 'Group'];
+      // Prefix cells that a spreadsheet would treat as a formula.
+      const cell = (v) => { let s = v == null ? '' : v === true ? 'Yes' : v === false ? 'No' : String(v);
+        if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`; return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+      out = { csv: '\ufeff' + [cols.join(','), ...rows.map((row) => cols.map((c) => cell(row[c])).join(','))].join('\r\n'), filename };
+    }
+    // Logged only once the file is built, so a failed export leaves no audit entry.
+    await transaction((tx) => new sql.Request(tx).input('by', user.email).input('n', String(rows.length)).input('after', JSON.stringify({ format, group: key }))
+      .query("INSERT dbo.AuditLog (ChangedBy, Action, TableName, RecordID, After) VALUES (@by, 'EXPORT', 'Applicants', @n, @after)"));
+    return out;
   }],
 ];
 

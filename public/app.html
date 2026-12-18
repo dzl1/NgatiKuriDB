@@ -18,7 +18,16 @@
     <a class="brand" href="/people"><span class="brand-mark" aria-hidden="true">H</span>Harbour</a>
     <div class="topbar-right">
       <a id="accessLink" class="button button-quiet" href="/admin" hidden>Manage access</a>
-      <a id="exportLink" class="button button-quiet" href="/api/export.csv" hidden>Export CSV</a>
+      <details id="exportMenu" class="menu" hidden>
+        <summary class="button button-quiet">Export</summary>
+        <div class="menu-list">
+          <label class="menu-field">Who to export
+            <select id="exportGroup"><option value="all">All people</option></select>
+          </label>
+          <a href="/api/export.csv" download><strong>CSV</strong><span>Every field, for a spreadsheet</span></a>
+          <a href="/api/export.pdf" download><strong>PDF</strong><span>Printable list, without notes</span></a>
+        </div>
+      </details>
       <span class="who"><span id="userName"></span><span id="userRole" class="role"></span></span>
       <a class="button button-quiet" href="/.auth/logout?post_logout_redirect_uri=/">Sign out</a>
     </div>
