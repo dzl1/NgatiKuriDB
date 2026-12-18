@@ -11,15 +11,16 @@ const MARGIN = 36; const SIZE = 7.5; const PAD = 3;
 const nzDate = (iso) => { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${Number(d)}/${Number(m)}/${y}`; };
 const COLUMNS = [
   ['ID', 30, (r) => r.ApplicantID],
-  ['Name', 130, (r) => [r.LastName, [r.FirstName, r.MiddleNames].filter(Boolean).join(' ')].filter(Boolean).join(', ')],
-  ['Born', 50, (r) => nzDate(r.DOB)],
-  ['Age', 26, (r) => r.Age],
-  ['Gender', 36, (r) => r.Gender],
-  ['Status', 104, (r) => r.Status],
-  ['Address', 140, (r) => [r.Address0, r.Address1, r.Address2, r.Address3].filter(Boolean).join(', ')],
-  ['Phone', 72, (r) => [r.PhoneNumber, r.Mobile].filter(Boolean).join('\n')],
-  ['Email', 134, (r) => r.Email],
-  ['Deceased', 48, (r) => (r.Deceased ? nzDate(r.DeceasedDate) || 'Yes' : '')],
+  ['Name', 120, (r) => [r.LastName, [r.FirstName, r.MiddleNames].filter(Boolean).join(' ')].filter(Boolean).join(', ')],
+  ['Born', 48, (r) => nzDate(r.DOB)],
+  ['Age', 24, (r) => r.Age],
+  ['Gender', 34, (r) => r.Gender],
+  ['Status', 96, (r) => r.Status],
+  ['Constituency', 62, (r) => r.Constituency],
+  ['Address', 112, (r) => [r.Address0, r.Address1, r.Address2, r.Address3].filter(Boolean).join(', ')],
+  ['Phone', 70, (r) => [r.PhoneNumber, r.Mobile].filter(Boolean).join('\n')],
+  ['Email', 128, (r) => r.Email],
+  ['Deceased', 46, (r) => (r.Deceased ? nzDate(r.DeceasedDate) || 'Yes' : '')],
 ];
 
 function peoplePdf(rows, { exportedBy, date, group, ages }) {

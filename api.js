@@ -209,6 +209,10 @@ const GROUPS = [
   { key: 'deceased', label: 'Deceased', detail: 'Everyone recorded as deceased, whatever their status' },
 ];
 
+// Constituency codes from the old Access database. A and B were always mailed as General (same as the app's profile).
+const CONSTITUENCY = { G: 'General', A: 'General', B: 'General', M: 'Muriwhenua', T: 'Ngāti Kuri Rohe' };
+const constituencyName = (code) => { const c = String(code ?? '').trim().toUpperCase(); return c ? CONSTITUENCY[c] || `Code ${c}` : ''; };
+
 // Age in completed years: today (NZ date, passed as @today) for the living, the date of death for the deceased if known.
 const ageSql = (t = '') => {
   const ref = `COALESCE(CASE WHEN ${t}Deceased = 1 THEN ${t}DeceasedDate END, @today)`;
@@ -538,11 +542,11 @@ const routes = [
     const label = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));
     const r = await req.query(`SELECT a.ApplicantID, a.LastName, a.FirstName, a.MiddleNames, CONVERT(char(10), a.DOB, 23) AS DOB,
       CASE WHEN a.DOB IS NOT NULL THEN ${ageSql('a.')} END AS Age, a.Gender,
-      a.Address0, a.Address1, a.Address2, a.Address3, a.PhoneNumber, a.Mobile, a.Email, s.ApplicantStatus AS Status, a.Deceased,
+      a.Address0, a.Address1, a.Address2, a.Address3, a.PhoneNumber, a.Mobile, a.Email, s.ApplicantStatus AS Status, a.Constituancy AS Constituency, a.Deceased,
       CONVERT(char(10), a.DeceasedDate, 23) AS DeceasedDate, a.Notes, ${groupSql('a.')} AS GroupKey
       FROM dbo.Applicants a LEFT JOIN dbo.ApplicantStatus s ON s.ApplicantStatusID = a.ApplicantStatusID
       WHERE a.DeletedAt IS NULL${where} ORDER BY a.LastName, a.FirstName`);
-    const rows = r.recordset.map(({ GroupKey, ...row }) => ({ ...row, Group: label[GroupKey] }));
+    const rows = r.recordset.map(({ GroupKey, ...row }) => ({ ...row, Constituency: constituencyName(row.Constituency), Group: label[GroupKey] }));
     const date = new Date().toISOString().slice(0, 10);
     const ages = ageLabel(ageMin, ageMax);
     const filename = `harbour-${group ? group.key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`) : 'all'}-people${ages ? `-${ages.replace(/ /g, '-')}` : ''}-${date}.${format}`;

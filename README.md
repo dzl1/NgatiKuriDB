@@ -120,7 +120,7 @@ Files are checked by their actual contents, so a renamed file of another type is
   - **CSV**: every field, including notes, for use in a spreadsheet.
   - **PDF**: a printable A4 landscape list (ID, name, date of birth, gender, status, address, phones, email, date of death) marked confidential on every page. Notes are left out.
 
-  Each export is recorded in the audit log with its format, group, ages and the number of people. Both formats include an Age column, and the CSV also has a Group column.
+  Each export is recorded in the audit log with its format, group, ages and the number of people. Both formats include Age and Constituency (shown as General, Muriwhenua or Ngāti Kuri Rohe; old codes A and B as General), and the CSV also has a Group column.
 
   **Age** is in completed years as of today (NZ time). For deceased people it is their age at death when the date of death is recorded. When an age filter is set, people with no date of birth are left out. The people list has the same **Age from / to** boxes, which combine with the Membership group filter and search, and the list count says how many were left out for having no date of birth.
 
